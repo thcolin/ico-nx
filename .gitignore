@@ -1,0 +1,5 @@
+build/
+generated/
+*.iso
+*.elf
+*.nro
