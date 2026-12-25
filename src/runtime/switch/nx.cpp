@@ -1,5 +1,6 @@
 #include "nx.h"
 
+#include "../guest/menu_nav.h"
 #include "../host/input.h"
 #include "../runtime.h"
 
@@ -218,7 +219,7 @@ struct Bind {
     uint16_t pad;
 };
 const Bind kBinds[] = {
-    {HidNpadButton_A, RT_PAD_CROSS},   {HidNpadButton_B, RT_PAD_CIRCLE},
+    {HidNpadButton_A, RT_PAD_CROSS},
     {HidNpadButton_Y, RT_PAD_SQUARE},  {HidNpadButton_X, RT_PAD_TRIANGLE},
     {HidNpadButton_L, RT_PAD_L1},      {HidNpadButton_R, RT_PAD_R1},
     {HidNpadButton_ZL, RT_PAD_L2},     {HidNpadButton_ZR, RT_PAD_R2},
@@ -262,6 +263,12 @@ bool rt_nx_pad_read(int port, RtPadState* out) {
     *out = RtPadState{};
     for (const Bind& b : kBinds)
         if (held & b.nx) out->buttons |= b.pad;
+    /* The game cancels with triangle. B does it on its menus and is circle in
+     * play, and keeps the meaning it had when it went down until it comes up. */
+    static uint16_t b_as[RT_PAD_PORTS] = {};
+    if (!(held & HidNpadButton_B)) b_as[port] = 0;
+    else if (!b_as[port]) b_as[port] = rt_guest_menu_active() ? RT_PAD_TRIANGLE : RT_PAD_CIRCLE;
+    out->buttons |= b_as[port];
     const HidAnalogStickState l = padGetStickPos(&p, 0), r = padGetStickPos(&p, 1);
     out->lx = axis(l.x);
     out->ly = axis(-l.y);
