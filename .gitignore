@@ -36,3 +36,4 @@ compile_commands.json
 # Switch
 *.nro
 *.nacp
+/switch_sd/
