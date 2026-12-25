@@ -64,6 +64,11 @@
  * variable only and has no settings.json twin.
  */
 #include "gs_backend.h"
+#if defined(__SWITCH__) && defined(ICORECOMP_HW_GS)
+#include "hw/hw_backend.h"
+
+#include <switch.h>
+#endif
 
 /* RT_PGS_PRESENT_* : the presentation vocabulary GsBackend speaks, whichever
  * renderer is behind it. Declarations only; nothing here calls into the
@@ -549,6 +554,12 @@ void backend_atexit() {
 }
 
 GsBackend* make_backend(const char* mode, const char* dump_path) {
+#if defined(__SWITCH__) && defined(ICORECOMP_HW_GS)
+    if (!mode || std::strcmp(mode, "dump") != 0) {
+        rt_log_info("gs", "GS backend: gs/hw on deko3d, 1280x720");
+        return gshw::make_backend(gshw::make_deko3d_gpu(nwindowGetDefault(), 1280, 720), {}).release();
+    }
+#endif
     if (!mode || !*mode) {
 #if defined(ICORECOMP_GS_LIVE_BY_DEFAULT) && defined(ICORECOMP_HAVE_LIVE_GS)
         rt_log_info("gs", "ICORECOMP_GS unset: this platform defaults to a live backend "
