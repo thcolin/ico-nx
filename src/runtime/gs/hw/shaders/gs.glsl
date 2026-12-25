@@ -7,6 +7,7 @@ layout(std140, binding = 0) uniform U {
     vec4 func;
     vec4 fx;
     vec4 size;
+    vec4 edge;
 } u;
 
 #ifdef STAGE_VERTEX
@@ -42,7 +43,7 @@ vec4 texture_function(vec4 ct) {
 
 vec4 sample_plain() {
     float lod = u.tex.x - log2(max(abs(v_stq.z), 1e-30));
-    vec4 ct = floor(textureLod(t_source, v_stq.xy / v_stq.z, lod) * 255.0 + 0.5);
+    vec4 ct = floor(textureLod(t_source, min(v_stq.xy / v_stq.z, u.edge.xy), lod) * 255.0 + 0.5);
     if (u.tex.y >= 0.0) ct.a = u.tex.y;
     return ct;
 }

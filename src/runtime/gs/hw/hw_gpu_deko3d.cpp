@@ -155,7 +155,7 @@ public:
 
     uint32_t create(uint32_t w, uint32_t h, uint32_t levels, Format f, bool target) override {
         dk::ImageLayout layout;
-        dk::ImageLayoutMaker{m_dev}.setFlags(target ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : 0)
+        dk::ImageLayoutMaker{m_dev}.setFlags(target ? DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression : 0)
             .setFormat(f == Format::Depth ? DkImageFormat_ZF32 : DkImageFormat_RGBA8_Unorm)
             .setDimensions(w, h).setMipLevels(levels).initialize(layout);
         auto image = new_image(layout, w, h, f == Format::Depth);
@@ -182,6 +182,13 @@ public:
         dk::ImageView view{m_images[id]->image};
         view.setMipLevels((uint8_t)level, 1);
         cmd().copyBufferToImage({dkMemBlockGetGpuAddr(p.mem) + p.offset, 0, 0}, view, {0, 0, 0, w, h, 1});
+        m_copied = true;
+    }
+
+    void copy(uint32_t from, uint32_t to, uint32_t w, uint32_t h) override {
+        const DkImageRect r{0, 0, 0, w, h, 1};
+        cmd().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        cmd().copyImage(dk::ImageView{m_images[from]->image}, r, dk::ImageView{m_images[to]->image}, r);
         m_copied = true;
     }
 

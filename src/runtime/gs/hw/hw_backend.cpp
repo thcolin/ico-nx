@@ -555,14 +555,17 @@ private:
         Target& t = target_slot(fbp, fbw, depth ? kDepth : kColor);
         h = std::min((h + 63) & ~63u, 1024u);
         if (t.tex && t.h >= h) return t;
-        if (t.tex) {
-            WARN_ONCE("target %03x grows from %u to %u lines and loses its picture", fbp, t.h, h);
-            m_gpu->destroy(t.tex);
-        }
+        const uint32_t old = t.tex, old_rows = t.th;
         t.w = fbw * 64; t.h = h;
         set_size(t);
         t.tex = m_gpu->create(t.tw, t.th, 1, depth ? Format::Depth : Format::Rgba8, true);
         if (depth) m_gpu->clear_depth(t.tex, 0); else m_gpu->clear_color(t.tex, 0);
+        if (old) {
+            /* A later pass reaches lower than the first did. The depth is
+             * cleared at the start of every picture and is not carried. */
+            if (!depth) m_gpu->copy(old, t.tex, t.tw, old_rows);
+            m_gpu->destroy(old);
+        }
         t.writes++;
         t.count = false;
         return t;
@@ -708,9 +711,15 @@ private:
         Target* src = o & kTargetBit ? &m_targets[o & ~kTargetBit] : nullptr;
         if (src && src->fbp * 32 == bp && src->fbw == gs_tex0_tbw(lo)
             && (psm == GS_PSMCT32 || psm == GS_PSMCT24 || (psm == GS_PSMT8H && src->z_source))) {
-            b.uv_u = 1.0f / (16.0f * src->w); b.uv_v = 1.0f / (16.0f * src->h);
-            b.st_s = w / src->w; b.st_t = h / src->h;
-            u.size[2] = (float)src->w; u.size[3] = (float)src->h;
+            /* A depth copy has no texels: the size that counts is the one of
+             * the depth buffer it stands for. */
+            const Target& real = src->z_source ? *src->z_source : *src;
+            b.uv_u = 1.0f / (16.0f * real.w); b.uv_v = 1.0f / (16.0f * real.h);
+            b.st_s = w / real.w; b.st_t = h / real.h;
+            u.size[2] = (float)real.w; u.size[3] = (float)real.h;
+            /* The texture may be only the top of the target. */
+            if (wms && w < real.w) u.edge[0] = w / real.w - 0.5f / real.tw;
+            if (wmt && h < real.h) u.edge[1] = h / real.h - 0.5f / real.th;
             b.tamin = 0; b.tamax = 255;
             u.tex[0] = -1e6f;
             if (src->z_source) {
@@ -822,6 +831,7 @@ private:
         u.blend[0] = 1;
         u.alpha[1] = 255;
         u.fx[3] = 1e9f;
+        u.edge[0] = u.edge[1] = 1e9f;
         if (m_regs.read(GS_REG_FBA_1 + c) & 1) u.func[3] = 128;
 
         if (p.tme) { bind_source(b, c); if (b.skip) { adopt(b); return; } }
@@ -1126,6 +1136,7 @@ private:
         d.u.tex[0] = -1e6f; d.u.tex[1] = 255;
         d.u.func[1] = 1; /* decal, opaque */
         d.u.size[0] = ow; d.u.size[1] = oh;
+        d.u.edge[0] = d.u.edge[1] = 1e9f;
         const uint32_t base_v = m_vn, first = m_in;
         for (int k = 0; k < 4; ++k)
             m_stream.v[m_vn++] = Vertex{k & 1 ? x1 : x0, k >> 1 ? y1 : 0, 0, 0x80808080, k & 1 ? w / sw : 0, k >> 1 ? h / sh : 0, 1};

@@ -106,6 +106,10 @@ public:
         glTextureSubImage2D(m_tex[id].id, (GLint)level, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     }
 
+    void copy(uint32_t from, uint32_t to, uint32_t w, uint32_t h) override {
+        glCopyImageSubData(m_tex[from].id, GL_TEXTURE_2D, 0, 0, 0, 0, m_tex[to].id, GL_TEXTURE_2D, 0, 0, 0, 0, (GLsizei)w, (GLsizei)h, 1);
+    }
+
     Stream next_stream() override { return {m_v.data(), m_i.data(), kVertices, kIndices}; }
 
     void clear_color(uint32_t id, uint32_t rgba) override {

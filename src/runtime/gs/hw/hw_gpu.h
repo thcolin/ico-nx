@@ -31,6 +31,7 @@ struct Uniforms {
     float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, w = 128 for FBA */
     float fx[4];     /* effect source mode, destination alpha test, depth to index, Z limit */
     float size[4];   /* native target w, h, native source w, h */
+    float edge[4];   /* last coordinate a clamped texture may sample s, t; unused */
 };
 
 enum class Format : uint8_t { Rgba8, Depth };
@@ -75,6 +76,9 @@ public:
     virtual uint32_t create(uint32_t w, uint32_t h, uint32_t levels, Format f, bool target) = 0;
     virtual void destroy(uint32_t id) = 0;
     virtual void upload(uint32_t id, uint32_t level, uint32_t w, uint32_t h, const uint32_t* rgba) = 0;
+
+    /* Colour targets of the same width, first rows. */
+    virtual void copy(uint32_t from, uint32_t to, uint32_t w, uint32_t h) = 0;
 
     /* The mapped memory draws index into; a new one starts empty. */
     virtual Stream next_stream() = 0;
