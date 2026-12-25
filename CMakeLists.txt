@@ -104,13 +104,25 @@ set(ICORECOMP_RUNTIME_SOURCES
     src/runtime/gs/gs_threaded.cpp
 )
 
+if(NINTENDO_SWITCH)
+    list(APPEND ICORECOMP_RUNTIME_SOURCES src/runtime/switch/nx.cpp)
+    add_compile_definitions(_GNU_SOURCE)
+endif()
+
 add_executable(icorecomp-runtime ${ICORECOMP_RUNTIME_SOURCES})
+
+if(NINTENDO_SWITCH)
+    nx_generate_nacp(OUTPUT ico.nacp NAME "ICO" AUTHOR "thcolin" VERSION "0.1.0")
+    nx_create_nro(icorecomp-runtime NACP ico.nacp)
+endif()
 
 # host/crash_report.cpp resolves the module and offset behind a faulting
 # address with dladdr, which lives in libdl on the glibc versions that still
 # have a separate one. Empty on Windows and on a glibc that merged it into
 # libc, so this costs nothing where it is not needed.
-target_link_libraries(icorecomp-runtime PRIVATE ${CMAKE_DL_LIBS})
+if(NOT NINTENDO_SWITCH)
+    target_link_libraries(icorecomp-runtime PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 # Ships as ico / ico.exe. The target keeps its name so CI (--target
 # icorecomp-runtime) and every selftest reference stay valid.

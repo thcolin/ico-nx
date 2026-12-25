@@ -7,6 +7,7 @@
 #include "../runtime.h"
 #include "../snd/chime.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -426,6 +427,8 @@ int rt_audio_queued_frames() {
         return -1;
     }
     return queued / (int)(2 * sizeof(float));
+#elif defined(__SWITCH__)
+    return rt_nx_audio_queued_frames();
 #else
     return -1;
 #endif
@@ -447,6 +450,10 @@ void rt_audio_queue_stats(uint32_t* min_f, uint32_t* mean_f, uint32_t* max_f,
 #else
     *min_f = *mean_f = *max_f = 0;
     *underruns = 0;
+#ifdef __SWITCH__
+    *min_f = *mean_f = *max_f = (uint32_t)std::max(0, rt_nx_audio_queued_frames());
+    *underruns = rt_nx_audio_underruns();
+#endif
 #endif
 }
 
@@ -456,6 +463,13 @@ void rt_audio_init() {
     wav_open();
 #ifdef ICORECOMP_SND_SDL
     sdl_open();
+#elif defined(__SWITCH__)
+    if (rt_nx_audio_open()) {
+        static const float silence[RT_AUDIO_CUSHION_FRAMES * 2] = {};
+        rt_nx_audio_put(silence, RT_AUDIO_CUSHION_FRAMES);
+    } else {
+        rt_log_warn("audio", "audout could not be opened; playing without sound");
+    }
 #else
     rt_log_warn("audio", "built without SDL audio; %s",
         g_wav ? "WAV capture only" : "output discarded (set ICORECOMP_WAV_CAPTURE=path)");
@@ -504,10 +518,15 @@ void rt_audio_submit(const float* lr, uint32_t frames) {
     wav_submit(lr, frames);
 #ifdef ICORECOMP_SND_SDL
     sdl_submit(chime_mix(lr, frames), frames);
+#elif defined(__SWITCH__)
+    if (!rt_settings().audio.mute) rt_nx_audio_put(lr, frames);
 #endif
 }
 
 void rt_audio_shutdown() {
+#ifdef __SWITCH__
+    rt_nx_audio_close();
+#endif
     if (g_wav) {
         wav_write_header();
         std::fclose(g_wav);

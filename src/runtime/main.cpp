@@ -192,7 +192,11 @@ const char* signal_name(int sig) {
     std::_Exit(1);
 }
 
-#ifdef _WIN32
+#if defined(__SWITCH__)
+/* A CPU fault goes to __libnx_exception_handler (switch/nx.cpp). What is
+ * left for a signal is abort(). */
+void crash_handler(int sig) { crash_exit(sig, nullptr, nullptr); }
+#elif defined(_WIN32)
 /* Windows has no sigaction, and faults arrive through the SEH filter below
  * with far more detail than a signal carries, so this is only the fallback
  * for a CRT-raised signal. */
@@ -319,6 +323,8 @@ void install_crash_handler() {
     std::signal(SIGFPE, crash_handler);
     std::signal(SIGILL, crash_handler);
     std::signal(SIGABRT, crash_handler);
+#elif defined(__SWITCH__)
+    std::signal(SIGABRT, crash_handler);
 #else
     /* sigaction with SA_SIGINFO, not std::signal: the handler is then given
      * the address the faulting access touched and the machine context the
@@ -416,6 +422,8 @@ std::string g_restart_exe;
 std::string self_exe_path() {
 #ifdef __APPLE__
     return rt_apple_exe_path();
+#elif defined(__SWITCH__)
+    return std::string();
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);

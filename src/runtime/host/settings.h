@@ -176,7 +176,11 @@ struct RtSettings {
          * earlier build did. Window derives the factor from the presentation
          * surface's aspect and follows it across a resize; SixteenNine holds
          * 16/9. See guest/widescreen.cpp and docs/SETTINGS.md section 6. */
+#ifdef __SWITCH__
+        RtWidescreen widescreen = RtWidescreen::SixteenNine;
+#else
         RtWidescreen widescreen = RtWidescreen::Off;
+#endif
         /* How the two fields of an interlaced scanout become one output
          * frame: Adaptive weaves the still parts and bobs the moving parts,
          * Bob shows each field on its own, Weave always pairs the two newest
@@ -271,7 +275,11 @@ struct RtSettings {
          * chooses. English is also what this build falls back to when the
          * value it reads is outside its own five-entry table, so a run
          * behaves as the port always did. */
+#ifdef __SWITCH__
+        RtLanguage language = RtLanguage::French;
+#else
         RtLanguage language = RtLanguage::English;
+#endif
     } system;
     /* The local achievement observer (guest/achievements.h). All three are
      * hot and all three are host-side: the observer reads the game's own

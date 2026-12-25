@@ -83,7 +83,13 @@ constexpr int kNumPrios = 128;
 /* Host stack per guest-thread coroutine. Guest data lives in guest RAM; this
  * only holds the translated C frames, but interrupt-handler dispatch can
  * nest on top of a deep guest call chain, so be generous. */
+#ifdef __SWITCH__
+/* Horizon backs an allocation at once, and minicoro clears it: 2 MB for each
+ * of the game's 138 threads would cost memory and time at every creation. */
+constexpr size_t kCoroStackSize = 256u * 1024;
+#else
 constexpr size_t kCoroStackSize = 2u * 1024 * 1024;
+#endif
 /* Per-thread wake timestamps kept for the inventory's "wakes in the last
  * second". A thread woken by the vblank handler wakes 50 times a second on
  * PAL, so 128 covers that with room for a semaphore signalled harder, and

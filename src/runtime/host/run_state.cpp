@@ -42,6 +42,10 @@
  */
 #include "runtime.h"
 
+#ifdef __SWITCH__
+#include "switch/nx.h"
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -229,7 +233,12 @@ namespace {
 thread_local const char* t_thread_name = nullptr;
 }
 
-void rt_thread_set_name(const char* name) { t_thread_name = name; }
+void rt_thread_set_name(const char* name) {
+    t_thread_name = name;
+#ifdef __SWITCH__
+    rt_nx_place_thread(name);
+#endif
+}
 
 const char* rt_thread_name() {
     if (t_thread_name) return t_thread_name;

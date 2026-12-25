@@ -3,6 +3,10 @@
  */
 #include "input.h"
 
+#ifdef __SWITCH__
+#include "../switch/nx.h"
+#endif
+
 #include "../guest/menu_nav.h"
 #include "../runtime.h"
 #include "../ui/ui.h"
@@ -25,7 +29,7 @@
 
 namespace {
 
-enum class Provider { None, Script, Sdl };
+enum class Provider { None, Script, Switch, Sdl };
 Provider g_provider = Provider::None;
 bool g_inited = false;
 
@@ -853,6 +857,10 @@ void rt_input_init() {
     g_provider = Provider::Sdl;
     rt_log_info("input", "SDL provider selected (activates when the GS window path brings SDL up; "
         "no window = no controller)");
+#elif defined(__SWITCH__)
+    rt_nx_pad_init();
+    g_provider = Provider::Switch;
+    rt_log_info("input", "libnx controllers");
 #else
     g_provider = Provider::None;
     rt_log_info("input", "no input provider (no script, SDL not built): pads report no controller");
@@ -901,6 +909,11 @@ void rt_input_poll(uint64_t field) {
             } else if (sdl_active()) {
                 sdl_poll(field);
             }
+            break;
+#endif
+#ifdef __SWITCH__
+        case Provider::Switch:
+            if (!rt_nx_pad_update()) std::exit(0);
             break;
 #endif
         default:
@@ -1008,6 +1021,9 @@ bool rt_input_sdl_active() {
 bool rt_input_get(int port, RtPadState* out) {
     if (port < 0 || port >= RT_PAD_PORTS || !g_inited) return false;
     if (g_provider == Provider::None) return false;
+#ifdef __SWITCH__
+    if (g_provider == Provider::Switch) return rt_nx_pad_read(port, out);
+#endif
 #ifdef ICORECOMP_HAVE_SDL
     if (g_provider == Provider::Sdl && !sdl_active()) return false;
     /* Port 1 exists only while a second gamepad is open. Reporting a
@@ -1045,6 +1061,9 @@ void rt_input_set_actuators(int port, uint8_t small_motor, uint8_t big_motor) {
         g_act_small[port] = small_motor;
         g_act_big[port] = big_motor;
     }
+#ifdef __SWITCH__
+    if (g_provider == Provider::Switch) rt_nx_pad_rumble(port, small_motor, big_motor);
+#endif
 #ifdef ICORECOMP_HAVE_SDL
     if (g_provider == Provider::Sdl && gamepad_open(port)) {
         /* Each port rumbles its own pad: a jolt the game sends to port 1 is

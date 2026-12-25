@@ -42,6 +42,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef __SWITCH__
+#include "../switch/nx.h"
+#endif
+
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 
@@ -255,6 +259,8 @@ inline std::string rt_exe_dir() {
     if (path.empty()) return ".";
     size_t cut = path.find_last_of('/');
     return cut == std::string::npos ? std::string(".") : path.substr(0, cut);
+#elif defined(__SWITCH__)
+    return RT_NX_DIR;
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
@@ -448,6 +454,9 @@ inline std::string rt_exe_identity() {
         (unsigned long long)sb.st_size, tmv.tm_year + 1900, tmv.tm_mon + 1,
         tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     return out;
+#elif defined(__SWITCH__)
+    (void)out;
+    return "nro";
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
