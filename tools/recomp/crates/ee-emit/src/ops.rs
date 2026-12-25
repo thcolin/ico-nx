@@ -524,62 +524,54 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats, known: &mut Need) -> Result<Stri
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) d.u16x[i] = (uint16_t)(s.u16x[i] + t.u16x[i]);",
+            "d = rc_paddh(s, t);",
         ),
         "psubb" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 16; i++) d.u8x[i] = (uint8_t)(s.u8x[i] - t.u8x[i]);",
+            "d = rc_psubb(s, t);",
         ),
         "psubw" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 4; i++) d.u32x[i] = s.u32x[i] - t.u32x[i];",
+            "d = rc_psubw(s, t);",
         ),
         "pcgth" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) d.u16x[i] = s.s16x[i] > t.s16x[i] ? 0xFFFF : 0;",
+            "d = rc_pcgth(s, t);",
         ),
         "pmaxh" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) d.s16x[i] = s.s16x[i] > t.s16x[i] ? s.s16x[i] : t.s16x[i];",
+            "d = rc_pmaxh(s, t);",
         ),
         "pminh" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) d.s16x[i] = s.s16x[i] < t.s16x[i] ? s.s16x[i] : t.s16x[i];",
+            "d = rc_pminh(s, t);",
         ),
         "psllh" | "psrlh" | "psrah" => {
             let (rd, rt, sa) = (gpr(ops, 0), gpr(ops, 1), dec(ops) & 15);
-            let body = match m {
-                "psllh" => format!(
-                    "for (int i = 0; i < 8; i++) d.u16x[i] = (uint16_t)(t.u16x[i] << {sa});"
-                ),
-                "psrlh" => format!("for (int i = 0; i < 8; i++) d.u16x[i] = t.u16x[i] >> {sa};"),
-                _ => format!(
-                    "for (int i = 0; i < 8; i++) d.u16x[i] = (uint16_t)(t.s16x[i] >> {sa});"
-                ),
-            };
+            let body = format!("d = rc_{m}(t, {sa});");
             mmi2(rd, rt, &body)
         }
         "pextlb" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) { d.u8x[2 * i] = t.u8x[i]; d.u8x[2 * i + 1] = s.u8x[i]; }",
+            "d = rc_pextlb(s, t);",
         ),
         "pextub" => mmi3(
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) { d.u8x[2 * i] = t.u8x[i + 8]; d.u8x[2 * i + 1] = s.u8x[i + 8]; }",
+            "d = rc_pextub(s, t);",
         ),
         "pextlw" => mmi3(
             gpr(ops, 0),
@@ -614,7 +606,7 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats, known: &mut Need) -> Result<Stri
             gpr(ops, 0),
             gpr(ops, 1),
             gpr(ops, 2),
-            "for (int i = 0; i < 8; i++) { d.u8x[i] = t.u8x[2 * i]; d.u8x[8 + i] = s.u8x[2 * i]; }",
+            "d = rc_ppacb(s, t);",
         ),
         "pand" => mmi3(
             gpr(ops, 0),

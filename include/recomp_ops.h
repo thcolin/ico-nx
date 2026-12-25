@@ -88,7 +88,13 @@ RC_INLINE rc_u128 rc_read128(uint32_t a) {
     uint8_t* p = rc_page(a);
     rc_u128 v;
     if (!p) return rt_mmio_read128(a);
-    memcpy(&v, p + (a & 0xFFF0), 16); /* lq masks to 16-byte alignment */
+    /* lq masks to 16-byte alignment. As one vector: a pair of 64-bit halves
+     * stalls the vector load that usually reads the register next. */
+#if defined(__aarch64__)
+    vst1q_u8(v.u8x, vld1q_u8(p + (a & 0xFFF0)));
+#else
+    memcpy(&v, p + (a & 0xFFF0), 16);
+#endif
     return v;
 }
 RC_INLINE void rc_write8(uint32_t a, uint8_t v) {
@@ -109,7 +115,12 @@ RC_INLINE void rc_write64(uint32_t a, uint64_t v) {
 }
 RC_INLINE void rc_write128(uint32_t a, rc_u128 v) {
     uint8_t* p = rc_page(a);
-    if (p) memcpy(p + (a & 0xFFF0), &v, 16); else rt_mmio_write128(a, v);
+    if (!p) { rt_mmio_write128(a, v); return; }
+#if defined(__aarch64__)
+    vst1q_u8(p + (a & 0xFFF0), vld1q_u8(v.u8x));
+#else
+    memcpy(p + (a & 0xFFF0), &v, 16);
+#endif
 }
 
 /* ---- multiply / divide -------------------------------------------------
@@ -223,13 +234,83 @@ RC_INLINE void rc_sdr(uint32_t a, uint64_t v) {
  * byte-granular per recomp_context.h). Byte positions past the funnel
  * read as zero (sa is masked to 0..31). */
 RC_INLINE rc_u128 rc_qfsrv(rc_u128 rs, rc_u128 rt, uint32_t sa_bytes) {
+    const uint32_t s = sa_bytes & 0x1F;
     rc_u128 d;
-    uint32_t s = sa_bytes & 0x1F;
-    for (int i = 0; i < 16; i++) {
-        uint32_t j = (uint32_t)i + s;
-        d.u8x[i] = j < 16 ? rt.u8x[j] : (j < 32 ? rs.u8x[j - 16] : 0);
-    }
+#if defined(__aarch64__)
+    /* tbl gives zero for an index past its table, so each operand answers for
+     * its own bytes; the two-register form would go through the stack. */
+    static const uint8_t iota[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8x16_t at = vaddq_u8(vld1q_u8(iota), vdupq_n_u8((uint8_t)s));
+    vst1q_u8(d.u8x, vorrq_u8(vqtbl1q_u8(vld1q_u8(rt.u8x), at),
+                             vqtbl1q_u8(vld1q_u8(rs.u8x), vsubq_u8(at, vdupq_n_u8(16)))));
+#else
+    rc_u128 v[3];
+    memset(&v[2], 0, 16);
+    v[0] = rt;
+    v[1] = rs;
+    memcpy(&d, (const uint8_t*)v + s, 16);
+#endif
     return d;
+}
+
+/* ---- MMI ----------------------------------------------------------------
+ * The parallel halfword and byte operations, d = op(rs, rt). Left to the
+ * compiler as lane loops, most of them come out one lane at a time. */
+#if defined(__aarch64__)
+typedef int16x8_t rc_mmi;
+RC_INLINE rc_mmi rc_mmi_in(const rc_u128* v) { return vreinterpretq_s16_u8(vld1q_u8(v->u8x)); }
+RC_INLINE rc_u128 rc_mmi_out(rc_mmi v) {
+    rc_u128 d;
+    vst1q_u8(d.u8x, vreinterpretq_u8_s16(v));
+    return d;
+}
+#define RC_MMI_B(v) vreinterpretq_s8_s16(v)
+#define RC_MMI_PICK(neon, sse) neon
+#elif defined(RC_VU_SSE2)
+typedef __m128i rc_mmi;
+RC_INLINE rc_mmi rc_mmi_in(const rc_u128* v) { return _mm_load_si128((const __m128i*)v); }
+RC_INLINE rc_u128 rc_mmi_out(rc_mmi v) {
+    rc_u128 d;
+    _mm_store_si128((__m128i*)&d, v);
+    return d;
+}
+#define RC_MMI_PICK(neon, sse) sse
+#else
+#error "generated code needs NEON or SSE2"
+#endif
+
+#define RC_MMI3(name, neon, sse)                                 \
+    RC_INLINE rc_u128 name(rc_u128 rs, rc_u128 rt) {             \
+        const rc_mmi s = rc_mmi_in(&rs), t = rc_mmi_in(&rt);     \
+        return rc_mmi_out(RC_MMI_PICK(neon, sse));               \
+    }
+RC_MMI3(rc_paddh, vaddq_s16(s, t), _mm_add_epi16(s, t))
+RC_MMI3(rc_psubb, vreinterpretq_s16_s8(vsubq_s8(RC_MMI_B(s), RC_MMI_B(t))), _mm_sub_epi8(s, t))
+RC_MMI3(rc_psubw, vreinterpretq_s16_s32(vsubq_s32(vreinterpretq_s32_s16(s), vreinterpretq_s32_s16(t))),
+        _mm_sub_epi32(s, t))
+RC_MMI3(rc_pcgth, vreinterpretq_s16_u16(vcgtq_s16(s, t)), _mm_cmpgt_epi16(s, t))
+RC_MMI3(rc_pmaxh, vmaxq_s16(s, t), _mm_max_epi16(s, t))
+RC_MMI3(rc_pminh, vminq_s16(s, t), _mm_min_epi16(s, t))
+RC_MMI3(rc_pextlb, vreinterpretq_s16_s8(vzip1q_s8(RC_MMI_B(t), RC_MMI_B(s))), _mm_unpacklo_epi8(t, s))
+RC_MMI3(rc_pextub, vreinterpretq_s16_s8(vzip2q_s8(RC_MMI_B(t), RC_MMI_B(s))), _mm_unpackhi_epi8(t, s))
+RC_MMI3(rc_ppacb, vreinterpretq_s16_s8(vuzp1q_s8(RC_MMI_B(t), RC_MMI_B(s))),
+        _mm_packus_epi16(_mm_and_si128(t, _mm_set1_epi16(0xFF)), _mm_and_si128(s, _mm_set1_epi16(0xFF))))
+#undef RC_MMI3
+
+/* The shift amount is 0..15 and constant in generated code. */
+RC_INLINE rc_u128 rc_psllh(rc_u128 rt, int sa) {
+    const rc_mmi t = rc_mmi_in(&rt);
+    return rc_mmi_out(RC_MMI_PICK(vshlq_s16(t, vdupq_n_s16((int16_t)sa)), _mm_slli_epi16(t, sa)));
+}
+RC_INLINE rc_u128 rc_psrlh(rc_u128 rt, int sa) {
+    const rc_mmi t = rc_mmi_in(&rt);
+    return rc_mmi_out(RC_MMI_PICK(
+        vreinterpretq_s16_u16(vshlq_u16(vreinterpretq_u16_s16(t), vdupq_n_s16((int16_t)-sa))),
+        _mm_srli_epi16(t, sa)));
+}
+RC_INLINE rc_u128 rc_psrah(rc_u128 rt, int sa) {
+    const rc_mmi t = rc_mmi_in(&rt);
+    return rc_mmi_out(RC_MMI_PICK(vshlq_s16(t, vdupq_n_s16((int16_t)-sa)), _mm_srai_epi16(t, sa)));
 }
 
 /* ---- FPU tier 0 -------------------------------------------------------- */
