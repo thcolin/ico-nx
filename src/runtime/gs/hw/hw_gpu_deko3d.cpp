@@ -179,6 +179,10 @@ public:
     void upload(uint32_t id, uint32_t level, uint32_t w, uint32_t h, const uint32_t* rgba) override {
         const Arena::Piece p = slot().data.take(m_dev, w * h * 4, 256, kChunk);
         std::memcpy((uint8_t*)dkMemBlockGetCpuAddr(p.mem) + p.offset, rgba, (size_t)w * h * 4);
+        /* A picture that is written again may still be read by the draws
+         * before this point; a fresh one cannot. */
+        if (m_images[id]->filled >> level & 1) cmd().barrier(DkBarrier_Full, 0);
+        m_images[id]->filled |= 1u << level;
         dk::ImageView view{m_images[id]->image};
         view.setMipLevels((uint8_t)level, 1);
         cmd().copyBufferToImage({dkMemBlockGetGpuAddr(p.mem) + p.offset, 0, 0}, view, {0, 0, 0, w, h, 1});
@@ -274,6 +278,7 @@ private:
         ImagePool::Slice mem;
         uint32_t w = 0, h = 0;
         bool depth = false;
+        uint32_t filled = 0;  /* levels uploaded once */
         bool written = false; /* rendered to since the last image barrier */
     };
     struct Slot {
