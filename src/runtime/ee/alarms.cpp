@@ -77,6 +77,20 @@ struct Alarm {
 };
 
 Alarm g_alarms[kMaxAlarms];
+/* What the table says, kept beside it: the clock and the interrupt delivery
+ * ask on every MMIO access and every backedge. recount after each change. */
+uint64_t g_next_due = UINT64_MAX;
+bool g_any_pending = false;
+
+void recount() {
+    g_next_due = UINT64_MAX;
+    g_any_pending = false;
+    for (const Alarm& al : g_alarms) {
+        if (al.armed && al.due < g_next_due) g_next_due = al.due;
+        g_any_pending |= al.pending;
+    }
+}
+
 uint64_t g_arms = 0;
 uint64_t g_fires = 0;
 bool g_first_fire_logged = false;
@@ -204,6 +218,7 @@ int rt_alarm_set(uint32_t time, uint32_t handler, uint32_t arg, uint32_t gp) {
          * docs/TARGET.md. If one is ever seen, the fix is a hook here that
          * re-bases every pending alarm, for symmetry with the other two. */
         al.due = rt_clock_now() + (uint64_t)t * rt_cycles_per_hblank();
+        recount();
         ++g_arms;
         if ((g_arms & (g_arms - 1)) == 0) {
             rt_log_debug("alarm", "armed id=%d time=%u ticks (%.3f ms) handler=0x%08x arg=0x%08x "
@@ -250,33 +265,25 @@ int rt_alarm_release(int id) {
      * "not yet delivered". No game code takes this path. */
     const bool was_pending = al.pending;
     al = Alarm{};
+    recount();
     rt_log_info("alarm", "released id=%d (%s)", id, was_pending ? "was due, handler not yet run" : "was armed");
     return id;
 }
 
-uint64_t rt_alarms_next_event() {
-    uint64_t best = UINT64_MAX;
-    for (const Alarm& al : g_alarms) {
-        if (al.armed && al.due < best) best = al.due;
-    }
-    return best;
-}
+uint64_t rt_alarms_next_event() { return g_next_due; }
 
 void rt_alarms_run_due() {
     const uint64_t now = rt_clock_now();
+    if (g_next_due > now) return;
     for (Alarm& al : g_alarms) {
         if (!al.armed || al.due > now) continue;
         al.armed = false;
         al.pending = true;
     }
+    recount();
 }
 
-bool rt_alarms_pending() {
-    for (const Alarm& al : g_alarms) {
-        if (al.pending) return true;
-    }
-    return false;
-}
+bool rt_alarms_pending() { return g_any_pending; }
 
 void rt_alarms_dispatch_pending() {
     RT_PROF_ZONE(RT_PROF_INTC);
@@ -286,6 +293,7 @@ void rt_alarms_dispatch_pending() {
          * that re-arms an alarm can reuse this entry. */
         const Alarm fired = g_alarms[i];
         g_alarms[i] = Alarm{};
+        recount();
         ++g_fires;
         if (!g_first_fire_logged) {
             g_first_fire_logged = true;

@@ -152,7 +152,7 @@ struct StatCache {
 };
 StatCache g_read_cache{}, g_write_cache{};
 
-AccessStat& stat_for(uint32_t addr, std::unordered_map<uint32_t, AccessStat>& stats, StatCache& cache) {
+inline AccessStat& stat_for(uint32_t addr, std::unordered_map<uint32_t, AccessStat>& stats, StatCache& cache) {
     const size_t i = (addr >> 4) & (kStatCacheSize - 1);
     if (cache.valid[i] && cache.addr[i] == addr) return *cache.st[i];
     AccessStat& st = stats[addr];
@@ -164,13 +164,7 @@ AccessStat& stat_for(uint32_t addr, std::unordered_map<uint32_t, AccessStat>& st
 
 bool is_pow2(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
 
-void log_access(const char* dir, uint32_t addr, int size_bits, uint64_t value,
-                std::unordered_map<uint32_t, AccessStat>& stats, StatCache& cache) {
-    AccessStat& st = stat_for(addr, stats, cache);
-    ++st.count;
-    st.last_value = value;
-    if (!is_pow2(st.count)) return;
-
+void log_access_line(const char* dir, uint32_t addr, int size_bits, uint64_t value, const AccessStat& st) {
     const char* name = mmio_name(addr);
     if (name) {
         rt_log_debug("mmio", "%s%-3d 0x%08x (%-14s) = 0x%llx  [access #%llu]",
@@ -179,6 +173,14 @@ void log_access(const char* dir, uint32_t addr, int size_bits, uint64_t value,
         rt_log_debug("mmio", "%s%-3d 0x%08x = 0x%llx  [access #%llu]",
             dir, size_bits, addr, (unsigned long long)value, (unsigned long long)st.count);
     }
+}
+
+inline void log_access(const char* dir, uint32_t addr, int size_bits, uint64_t value,
+                       std::unordered_map<uint32_t, AccessStat>& stats, StatCache& cache) {
+    AccessStat& st = stat_for(addr, stats, cache);
+    ++st.count;
+    st.last_value = value;
+    if (is_pow2(st.count)) log_access_line(dir, addr, size_bits, value, st);
 }
 
 /* Physical address for kseg0/kseg1 accesses to hardware registers. */
