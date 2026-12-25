@@ -434,6 +434,7 @@ constexpr uint32_t RT_ICO_KANBAN_FLAG_FADING = 0x1;
  * screens on other entries would still be pointed at correctly. */
 constexpr uint32_t RT_ICO_KANBAN_LAYOUT_LANGUAGE = 0;
 constexpr uint32_t RT_ICO_KANBAN_LAYOUT_VIDEO_MODE = 1;
+constexpr uint32_t RT_ICO_ITEM_60HZ = 0x22;
 
 /* ---- the boot state machine's two state words (boot trace) ---------------
  *

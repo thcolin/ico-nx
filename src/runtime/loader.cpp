@@ -15,6 +15,8 @@
  * standard public ELF32 ABI, not anything decomp-derived.
  */
 #include "runtime.h"
+#include "guest/ico_syms.h"
+#include "recomp_ops.h"
 
 #include "target.h"
 
@@ -600,6 +602,15 @@ void rt_load_elf(const LoaderConfig& cfg) {
         rt_log_warn("loader", "note: %u PT_LOAD segments found; docs/RULES.md/plan assumed exactly one (ICO's boot ELF has one)", load_count);
     }
     rt_log_info("loader", "load complete: %u PT_LOAD segment(s)", load_count);
+    /* First run, no save: the disc's 50/60 Hz screen opens on 60 Hz. */
+    const char* hz = std::getenv("ICORECOMP_DEFAULT_HZ");
+#ifdef __SWITCH__
+    if (!hz) hz = "60";
+#endif
+    if (hz && std::strcmp(hz, "60") == 0) {
+        rc_write32(RT_ICO_LAYOUT_TABLE + RT_ICO_KANBAN_LAYOUT_VIDEO_MODE * RT_ICO_LAYOUT_STRIDE +
+                   RT_ICO_LAYOUT_DEFAULT_ITEM, RT_ICO_ITEM_60HZ);
+    }
     /* The one ABI constant that follows the target rather than the machine.
      * SCES_507.60's .text ends at 0x00289BC4 and its .vutext at 0x0028ECB0,
      * where SCUS_971.13's .vutext ended at 0x002746C0, so the window this

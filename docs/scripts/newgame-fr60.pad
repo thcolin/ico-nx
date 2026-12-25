@@ -1,0 +1,18 @@
+# First start: French, 60 Hz, new game, up to the opening forest.
+# Without a save, the language screen opens on English on Linux and on French on the Switch: there, remove
+# the press of field 200. ICORECOMP_DEFAULT_HZ=60, the Switch's default, puts the cursor on 60 Hz.
+0 none
+200 down
+210 none
+500 cross
+510 none
+900 cross
+910 none
+1600 start
+1610 none
+1900 cross
+1910 none
+2600 cross
+2610 none
+3000 cross
+3010 none
