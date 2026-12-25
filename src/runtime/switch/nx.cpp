@@ -42,6 +42,7 @@ static void load_env() {
 /* tour.txt: stage numbers, one a line. Takes the first one out of the file for
  * this run, which logs to tour/<stage>.log, and asks hbloader to start the
  * program again while some are left. */
+static bool g_tour = false;
 static void take_tour_stage() {
     char path[64], stage[16] = "", rest[1024], log[64];
     std::snprintf(path, sizeof path, "%s/tour.txt", RT_NX_DIR);
@@ -56,6 +57,7 @@ static void take_tour_stage() {
     std::snprintf(log, sizeof log, "%s/tour", RT_NX_DIR);
     mkdir(log, 0777);
     std::snprintf(log, sizeof log, "%s/tour/%s.log", RT_NX_DIR, stage);
+    g_tour = true;
     setenv("ICORECOMP_STAGE", stage, 1);
     setenv("ICORECOMP_LOG", log, 1);
     if (!left || !(f = std::fopen(path, "w"))) return;
@@ -70,7 +72,6 @@ void userAppInit(void) {
     mkdir(RT_NX_DIR, 0777);
     load_env();
     take_tour_stage();
-    appletSetAutoSleepDisabled(false);
 }
 
 /* Offsets are from the start of the NRO, which is what addr2line wants
@@ -232,6 +233,8 @@ uint8_t axis(s32 v) { return (uint8_t)std::clamp((v + 32768) >> 8, 0, 255); }
 } // namespace
 
 void rt_nx_pad_init() {
+    /* Nobody touches the console during a tour. */
+    if (g_tour) appletSetAutoSleepDisabled(true);
     padConfigureInput(RT_PAD_PORTS, HidNpadStyleSet_NpadStandard);
     padInitialize(&g_pads[0], HidNpadIdType_No1, HidNpadIdType_Handheld);
     padInitialize(&g_pads[1], HidNpadIdType_No2);
