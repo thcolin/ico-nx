@@ -439,6 +439,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(icorecomp-ipu-selftest PRIVATE -Wall -Wextra -fno-strict-aliasing)
 endif()
 
+# The IDCT gives the same bits on every host only if no product is fused into
+# the sum that takes it (hw/ipu_kernels.h).
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(src/runtime/hw/ipu.cpp src/runtime/hw/ipu_selftest.cpp
+        PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 # ---- VIF1 UNPACK selftest -------------------------------------------------
 #
 # Differential test of the UNPACK rewrite in hw/vif1.cpp. That file keeps

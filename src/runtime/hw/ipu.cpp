@@ -97,16 +97,19 @@
  * result-register encodings that the manual leaves vague (VDEC result =
  * value | length << 16, the CMD-read bitstream peek, the BDEC trailing
  * start-code scan, CTRL write masking); no code was copied from it, per the
- * license rules in docs/RULES.md. The IDCT is this file's own implementation of
- * the standard's definition (Annex A) in double precision.
+ * license rules in docs/RULES.md. The IDCT is this project's own implementation
+ * of the standard's definition (Annex A) in double precision; it and the
+ * colour conversion are in hw/ipu_kernels.h.
  */
 #include "hw.h"
+
+#include "ipu_kernels.h"
 
 #include "../ee/kernel.h"
 #include "../prof.h"
 
+#include <algorithm>
 #include <cinttypes>
-#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -270,6 +273,13 @@ void trace_cmd(const char* fmt, ...) {
     va_end(ap);
 }
 
+/* Off below the debug level, and then not even the arguments are built: some
+ * of these sit in the guest's spin loops. */
+bool tracing() { return rt_log_level_enabled_for(RT_LOG_DEBUG, "ipu"); }
+#define trace(...) (tracing() ? trace(__VA_ARGS__) : (void)0)
+#define trace_state(...) (tracing() ? trace_state(__VA_ARGS__) : (void)0)
+#define trace_cmd(...) (tracing() ? trace_cmd(__VA_ARGS__) : (void)0)
+
 /* DMAtag ID names, in the DMAC chapter's order. */
 const char* tag_name(uint32_t id) {
     static const char* kNames[8] = {"REFE", "CNT", "NEXT", "REF", "REFS", "CALL", "RET", "END"};
@@ -288,6 +298,12 @@ uint8_t* ipu_dma_ptr(uint32_t addr) {
         rt_fatal("ipu", nullptr, "IPU DMA touches unmapped guest address 0x%08x", addr);
     }
     return p + (addr & 0xFFFF);
+}
+
+/* Quadwords from `addr` to where ipu_dma_ptr stops being contiguous. */
+uint32_t ipu_dma_run(uint32_t addr) {
+    const uint32_t block = (addr & 0x80000000u) ? 0x4000u : 0x10000u;
+    return (block - (addr & (block - 1))) / 16;
 }
 
 /* ---- toIPU DMA (ch4) pull source ----------------------------------------- */
@@ -331,7 +347,28 @@ void bind_regs() {
  * it reads bits out of it, which is what IPU_BP.FP counts. */
 constexpr size_t kFifoQw = 8;
 
-std::vector<uint8_t> g_in;   /* resident input bytes (FIFO + decode window) */
+/* A byte queue in one piece, with room past its end for a 64-bit load. */
+class InputQueue {
+public:
+    size_t size() const { return n_; }
+    const uint8_t* data() const { return buf_.data() + head_; }
+    uint8_t* append(size_t len) {
+        if (head_ + n_ + len + 8 > buf_.size()) {
+            std::memmove(buf_.data(), data(), n_);
+            head_ = 0;
+            if (n_ + len + 8 > buf_.size()) buf_.resize(2 * (n_ + len) + 4096);
+        }
+        n_ += len;
+        return buf_.data() + head_ + n_ - len;
+    }
+    void drop(size_t len) { head_ += len; n_ -= len; }
+    void clear() { head_ = n_ = 0; }
+
+private:
+    std::vector<uint8_t> buf_ = std::vector<uint8_t>(4096);
+    size_t head_ = 0, n_ = 0;
+};
+InputQueue g_in;             /* resident input bytes (FIFO + decode window) */
 size_t g_in_pos = 0;         /* decode cursor, in bits within g_in; rewinds on retry */
 size_t g_in_hw = 0;          /* hardware bit position: the high-water mark of g_in_pos */
 bool g_underflow = false;    /* set when a decode ran out of input */
@@ -478,13 +515,13 @@ void advance_walk() {
                 }
                 return;
             }
-            uint32_t madr = *g_ch4_reg[1];
-            size_t base = g_in.size();
-            g_in.resize(base + 16);
-            std::memcpy(g_in.data() + base, ipu_dma_ptr(madr), 16);
-            *g_ch4_reg[1] = madr + 16;
-            *g_ch4_reg[2] -= 1;
-            ++g_to.delivered;
+            const uint32_t madr = *g_ch4_reg[1];
+            const uint32_t n = std::min({(uint32_t)(kFifoQw + 1 - walk_qw()), *g_ch4_reg[2],
+                                         ipu_dma_run(madr)});
+            std::memcpy(g_in.append(n * 16), ipu_dma_ptr(madr), n * 16);
+            *g_ch4_reg[1] = madr + n * 16;
+            *g_ch4_reg[2] -= n;
+            g_to.delivered += n;
             if (*g_ch4_reg[2] == 0 && (!g_to.chain || g_to.tag_end)) {
                 complete_ch4();
                 return;
@@ -642,15 +679,8 @@ bool ensure_bits(size_t n) {
 /* MSB-first peek of up to 32 bits at the current position. Caller must have
  * ensured availability. */
 uint32_t peek_bits(unsigned n) {
-    uint64_t acc = 0;
-    size_t byte = g_in_pos >> 3;
-    unsigned sh = (unsigned)(g_in_pos & 7);
-    for (int i = 0; i < 6; ++i) {
-        acc = (acc << 8) | (byte + i < g_in.size() ? g_in[byte + i] : 0);
-    }
-    /* acc holds 48 bits starting at byte; drop the sub-byte offset. */
-    acc = (acc >> (48 - sh - n)) & ((n == 32) ? 0xFFFFFFFFull : ((1ull << n) - 1));
-    return (uint32_t)acc;
+    if (n == 0) return 0;
+    return (uint32_t)((ipu_load_be64(g_in.data() + (g_in_pos >> 3)) << (g_in_pos & 7)) >> (64 - n));
 }
 
 void advance_bits(size_t n) {
@@ -677,7 +707,7 @@ int32_t get_signed(unsigned n) {
 
 /* Retire quadwords the decoder has left behind.
  *
- * Callable with a command mid-flight, because commit_scan pairs it with a
+ * Callable with a command mid-flight, because commit pairs it with a
  * fresh take_snapshot: the invariant is that a retry rewinds to the
  * snapshot, and the snapshot is taken after the compaction, never before
  * it. Whole quadwords only: the FIFO is a quadword queue and IPU_BP.BP is
@@ -687,7 +717,7 @@ void compact_in() {
     size_t drop = (g_in_pos / 128) * 16;
     if (drop > g_in.size()) drop = (g_in.size() / 16) * 16;
     if (drop == 0) return;
-    g_in.erase(g_in.begin(), g_in.begin() + (ptrdiff_t)drop);
+    g_in.drop(drop);
     g_in_pos -= drop * 8;
     g_in_hw = g_in_hw > drop * 8 ? g_in_hw - drop * 8 : 0;
 }
@@ -701,9 +731,8 @@ uint64_t g_out_produced = 0; /* bytes ever pushed; the retry snapshot's mark */
 size_t out_avail() { return g_out.size() - g_out_head; }
 
 void out_push(const void* data, size_t len) {
-    size_t base = g_out.size();
-    g_out.resize(base + len);
-    std::memcpy(g_out.data() + base, data, len);
+    const uint8_t* p = (const uint8_t*)data;
+    g_out.insert(g_out.end(), p, p + len);
     g_out_produced += len;
 }
 
@@ -726,10 +755,14 @@ void drain_ch3() {
         return;
     }
     while ((*g_ch3_reg[2] > 0 || g_from.drain_all) && out_avail() >= 16) {
-        std::memcpy(ipu_dma_ptr(*g_ch3_reg[1]), g_out.data() + g_out_head, 16);
-        g_out_head += 16;
-        *g_ch3_reg[1] += 16;
-        if (*g_ch3_reg[2] > 0) *g_ch3_reg[2] -= 1;
+        uint32_t n = std::min((uint32_t)(out_avail() / 16), ipu_dma_run(*g_ch3_reg[1]));
+        if (*g_ch3_reg[2] > 0) {
+            n = std::min(n, *g_ch3_reg[2]);
+            *g_ch3_reg[2] -= n;
+        }
+        std::memcpy(ipu_dma_ptr(*g_ch3_reg[1]), g_out.data() + g_out_head, n * 16);
+        g_out_head += n * 16;
+        *g_ch3_reg[1] += n * 16;
     }
     if (g_out_head == g_out.size()) {
         g_out.clear();
@@ -783,11 +816,7 @@ int ctrl_pct() { return (g_ctrl_bits >> 24) & 7; }
  * when the next `length` bits equal `code`. Sign bits, escape payloads and
  * the first-coefficient rule are handled by the decoders below. */
 
-struct Vlc {
-    uint16_t code;
-    uint8_t len;
-    int16_t val;
-};
+using Vlc = IpuVlc;
 
 /* B-1. Values 1..33; 0x22 = stuffing (MPEG1 only), 0x23 = escape; the
  * escape/stuffing VDEC result encoding (0xb0022/0xb0023) matches what the
@@ -803,6 +832,7 @@ constexpr Vlc kMbai[] = {
     {0x001D, 11, 28}, {0x001E, 11, 27}, {0x001F, 11, 26}, {0x0020, 11, 25},
     {0x0021, 11, 24}, {0x0022, 11, 23}, {0x0023, 11, 22},
 };
+constexpr auto kMbaiAt = ipu_vlc_lookup<11>(kMbai);
 
 /* Macroblock type flag values in the VDEC result (hardware encoding,
  * confirmed by what this binary's driver masks): */
@@ -812,12 +842,14 @@ constexpr int MB_MC_FRAME = 128; /* motion_type frame, bits 6-7 = 2 */
 constexpr Vlc kMbtI[] = {
     {0x0001, 1, MB_INTRA}, {0x0001, 2, MB_INTRA | MB_QUANT},
 };
+constexpr auto kMbtIAt = ipu_vlc_lookup<2>(kMbtI);
 constexpr Vlc kMbtP[] = {
     {0x0001, 1, MB_FORWARD | MB_PATTERN}, {0x0001, 2, MB_PATTERN},
     {0x0001, 3, MB_FORWARD}, {0x0001, 5, MB_QUANT | MB_PATTERN},
     {0x0002, 5, MB_QUANT | MB_FORWARD | MB_PATTERN}, {0x0003, 5, MB_INTRA},
     {0x0001, 6, MB_QUANT | MB_INTRA},
 };
+constexpr auto kMbtPAt = ipu_vlc_lookup<6>(kMbtP);
 constexpr Vlc kMbtB[] = {
     {0x0002, 2, MB_FORWARD | MB_BACKWARD},
     {0x0003, 2, MB_FORWARD | MB_BACKWARD | MB_PATTERN},
@@ -829,6 +861,7 @@ constexpr Vlc kMbtB[] = {
     {0x0002, 6, MB_QUANT | MB_BACKWARD | MB_PATTERN},
     {0x0003, 6, MB_QUANT | MB_FORWARD | MB_PATTERN},
 };
+constexpr auto kMbtBAt = ipu_vlc_lookup<6>(kMbtB);
 
 /* B-10 motion_code magnitude (the sign bit follows the code). */
 constexpr Vlc kMotion[] = {
@@ -838,10 +871,12 @@ constexpr Vlc kMotion[] = {
     {0x000D, 10, 15}, {0x000E, 10, 14}, {0x000F, 10, 13}, {0x0010, 10, 12},
     {0x0011, 10, 11},
 };
+constexpr auto kMotionAt = ipu_vlc_lookup<10>(kMotion);
 
 constexpr Vlc kDmv[] = {
     {0x0000, 1, 0}, {0x0002, 2, 1}, {0x0003, 2, -1},
 };
+constexpr auto kDmvAt = ipu_vlc_lookup<2>(kDmv);
 
 constexpr Vlc kCbp[] = {
     {0x0007, 3, 0x3C}, {0x000A, 4, 0x20}, {0x000B, 4, 0x10}, {0x000C, 4, 0x08},
@@ -861,29 +896,24 @@ constexpr Vlc kCbp[] = {
     {0x001F, 8, 0x07}, {0x0001, 9, 0x00}, {0x0002, 9, 0x27}, {0x0003, 9, 0x1B},
     {0x0004, 9, 0x3B}, {0x0005, 9, 0x37}, {0x0006, 9, 0x2F}, {0x0007, 9, 0x1F},
 };
+constexpr auto kCbpAt = ipu_vlc_lookup<9>(kCbp);
 
 constexpr Vlc kDcLuma[] = {
     {0x0000, 2, 1}, {0x0001, 2, 2}, {0x0004, 3, 0}, {0x0005, 3, 3},
     {0x0006, 3, 4}, {0x000E, 4, 5}, {0x001E, 5, 6}, {0x003E, 6, 7},
     {0x007E, 7, 8}, {0x00FE, 8, 9}, {0x01FE, 9, 10}, {0x01FF, 9, 11},
 };
+constexpr auto kDcLumaAt = ipu_vlc_lookup<9>(kDcLuma);
 constexpr Vlc kDcChroma[] = {
     {0x0000, 2, 0}, {0x0001, 2, 1}, {0x0002, 2, 2}, {0x0006, 3, 3},
     {0x000E, 4, 4}, {0x001E, 5, 5}, {0x003E, 6, 6}, {0x007E, 7, 7},
     {0x00FE, 8, 8}, {0x01FE, 9, 9}, {0x03FE, 10, 10}, {0x03FF, 10, 11},
 };
-
-/* B-14/B-15 DCT coefficient codes. run 64 = end of block, 65 = escape. */
-struct DctVlc {
-    uint16_t code;
-    uint8_t len;
-    uint8_t run;
-    uint8_t level;
-};
+constexpr auto kDcChromaAt = ipu_vlc_lookup<10>(kDcChroma);
 
 /* B-14; the first-coefficient rule ('1s' = (0,1) as the first coefficient
  * of a non-intra block) is handled in dct_vlc_decode. */
-constexpr DctVlc kDct14[] = {
+constexpr IpuDctVlc kDct14[] = {
     {0x0002, 2, 64, 0}, {0x0003, 2, 0, 1}, {0x0003, 3, 1, 1}, {0x0004, 4, 0, 2},
     {0x0005, 4, 2, 1}, {0x0005, 5, 0, 3}, {0x0006, 5, 4, 1}, {0x0007, 5, 3, 1},
     {0x0001, 6, 65, 0}, {0x0004, 6, 7, 1}, {0x0005, 6, 6, 1}, {0x0006, 6, 1, 2},
@@ -914,8 +944,9 @@ constexpr DctVlc kDct14[] = {
     {0x001B, 16, 31, 1}, {0x001C, 16, 30, 1}, {0x001D, 16, 29, 1}, {0x001E, 16, 28, 1},
     {0x001F, 16, 27, 1},
 };
+constexpr IpuDctLookup kDct14At = ipu_dct_lookup(kDct14);
 
-constexpr DctVlc kDct15[] = {
+constexpr IpuDctVlc kDct15[] = {
     {0x0002, 2, 0, 1}, {0x0002, 3, 1, 1}, {0x0006, 3, 0, 2}, {0x0006, 4, 64, 0},
     {0x0007, 4, 0, 3}, {0x0005, 5, 2, 1}, {0x0006, 5, 1, 2}, {0x0007, 5, 3, 1},
     {0x001C, 5, 0, 4}, {0x001D, 5, 0, 5}, {0x0001, 6, 65, 0}, {0x0004, 6, 0, 7},
@@ -948,6 +979,7 @@ constexpr DctVlc kDct15[] = {
     {0x0019, 16, 12, 2}, {0x001A, 16, 11, 2}, {0x001B, 16, 31, 1}, {0x001C, 16, 30, 1},
     {0x001D, 16, 29, 1}, {0x001E, 16, 28, 1}, {0x001F, 16, 27, 1},
 };
+constexpr IpuDctLookup kDct15At = ipu_dct_lookup(kDct15);
 
 /* Non-linear quantiser scale, ISO 13818-2 7.4.2.2 (q_scale_type = 1). */
 constexpr int kNonLinearQ[32] = {
@@ -971,11 +1003,17 @@ constexpr uint8_t kScanAlt[64] = {
     53, 61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
 };
 
-/* Generic VLC match: peeks up to 16 bits and scans the table. Returns the
- * index, or -1 for no match (caller raises ECD). Consumes the code. */
-template <size_t N>
-int vlc_decode(const Vlc (&tab)[N], int* len_out) {
-    if (!ensure_bits(16)) {
+/* Generic VLC match. Returns the index, or -1 for no match (caller raises
+ * ECD). Consumes the code. The scan is for the last bits of a stream. */
+template <size_t N, int kBits>
+int vlc_decode(const Vlc (&tab)[N], const IpuVlcLookup<kBits>& at, int* len_out) {
+    if (ensure_bits(16)) {
+        const int i = at.idx[peek_bits(kBits)];
+        if (i == 0xFF) return -1;
+        advance_bits(tab[i].len);
+        *len_out = tab[i].len;
+        return i;
+    } else {
         /* Near end of stream fewer than 16 bits can still hold a valid
          * short code; retry with what is available. */
         if (avail_bits() == 0) return -2;
@@ -1025,65 +1063,30 @@ int dct_vlc_decode(bool intra_vlc, bool first, int* run, int* level_mag, bool* n
         *negative = get_bits(1) != 0;
         return 0;
     }
-    const DctVlc* tab = intra_vlc ? kDct15 : kDct14;
-    size_t n = intra_vlc ? sizeof(kDct15) / sizeof(kDct15[0]) : sizeof(kDct14) / sizeof(kDct14[0]);
-    for (size_t i = 0; i < n; ++i) {
-        if ((window >> (17 - tab[i].len)) != tab[i].code) continue;
-        advance_bits(tab[i].len);
-        if (tab[i].run == 64) return 1; /* EOB */
-        if (tab[i].run == 65) {         /* escape: 6-bit run + 12-bit signed level */
-            if (!ensure_bits(18)) return -2;
-            *run = (int)get_bits(6);
-            int32_t lv = get_signed(12);
-            if (lv == 0 || lv == -2048) return -1; /* forbidden codes */
-            *negative = lv < 0;
-            *level_mag = lv < 0 ? -lv : lv;
-            return 0;
-        }
-        *run = tab[i].run;
-        *level_mag = tab[i].level;
-        if (!ensure_bits(1)) return -2;
-        *negative = get_bits(1) != 0;
+    const IpuDctEntry& e = (intra_vlc ? kDct15At : kDct14At).at(window >> 1);
+    if (!e.len) return -1;
+    if (e.run == 64) { /* EOB */
+        advance_bits(e.len);
+        return 1;
+    }
+    if (e.run == 65) { /* escape: 6-bit run + 12-bit signed level */
+        advance_bits(e.len);
+        if (!ensure_bits(18)) return -2;
+        *run = (int)get_bits(6);
+        int32_t lv = get_signed(12);
+        if (lv == 0 || lv == -2048) return -1; /* forbidden codes */
+        *negative = lv < 0;
+        *level_mag = lv < 0 ? -lv : lv;
         return 0;
     }
-    return -1;
+    *run = e.run;
+    *level_mag = e.level;
+    *negative = (window >> (16 - e.len)) & 1;
+    advance_bits(e.len + 1u);
+    return 0;
 }
 
-/* ---- IDCT ----------------------------------------------------------------
- * Straight double-precision implementation of the 8x8 inverse DCT as
- * defined by ISO/IEC 13818-2 Annex A. Own code, no external source. */
-
-double g_idct_mat[8][8]; /* [x][u] = C(u)/2 * cos((2x+1)u pi / 16) */
-bool g_idct_init = false;
-
-void idct_init() {
-    if (g_idct_init) return;
-    for (int x = 0; x < 8; ++x) {
-        for (int u = 0; u < 8; ++u) {
-            double cu = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
-            g_idct_mat[x][u] = 0.5 * cu * std::cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0);
-        }
-    }
-    g_idct_init = true;
-}
-
-void idct8x8(const int16_t in[64], double out[64]) {
-    double tmp[64];
-    for (int y = 0; y < 8; ++y) { /* rows: over u */
-        for (int x = 0; x < 8; ++x) {
-            double s = 0;
-            for (int u = 0; u < 8; ++u) s += g_idct_mat[x][u] * in[y * 8 + u];
-            tmp[y * 8 + x] = s;
-        }
-    }
-    for (int x = 0; x < 8; ++x) { /* columns: over v */
-        for (int y = 0; y < 8; ++y) {
-            double s = 0;
-            for (int v = 0; v < 8; ++v) s += g_idct_mat[y][v] * tmp[v * 8 + x];
-            out[y * 8 + x] = s;
-        }
-    }
-}
+const IpuIdct g_idct;
 
 /* ---- BDEC ---------------------------------------------------------------- */
 
@@ -1097,10 +1100,9 @@ void saturate_coeff(int32_t* v) {
 /* Decodes the AC (and for non-intra, all) coefficients of one block into
  * g_dct. Returns false either on input underflow (g_ecd clear: the caller
  * rewinds and retries when more input arrives) or on a bitstream error
- * (g_ecd set: the decode stops there). *any_ac reports whether any
- * coefficient other than g_dct[0] was written (DC-only blocks skip the
- * full IDCT). */
-bool decode_block_coeffs(bool intra, int qscale, bool* any_ac) {
+ * (g_ecd set: the decode stops there). *written gets one bit per
+ * coefficient stored (DC-only blocks skip the full IDCT). */
+bool decode_block_coeffs(bool intra, int qscale, uint64_t* written) {
     const uint8_t* scan = ctrl_as() ? kScanAlt : kScanZigzag;
     const uint8_t* w = intra ? g_iq : g_niq;
     int i = intra ? 0 : -1; /* coefficient index in scan order */
@@ -1132,7 +1134,7 @@ bool decode_block_coeffs(bool intra, int qscale, bool* any_ac) {
         if (neg) val = -val;
         saturate_coeff(&val);
         g_dct[j] = (int16_t)val;
-        if (j != 0) *any_ac = true;
+        *written |= 1ull << j;
     }
 }
 
@@ -1145,53 +1147,12 @@ struct MacroBlock16 {
 };
 MacroBlock16 g_mb16;
 
-/* CSC input layout (RAW8), 384 bytes. */
-struct MacroBlock8 {
-    uint8_t y[16][16];
-    uint8_t cb[8][8];
-    uint8_t cr[8][8];
-};
-
-void store_luma_block(int b, bool field_dct, const double* px, bool intra) {
-    for (int i = 0; i < 8; ++i) {
-        int row = field_dct ? ((b >> 1) + 2 * i) : ((b >> 1) * 8 + i);
-        int col = (b & 1) * 8;
-        for (int x = 0; x < 8; ++x) {
-            long v = std::lround(px[i * 8 + x]);
-            if (intra) {
-                if (v < 0) v = 0;
-                if (v > 255) v = 255;
-            } else {
-                if (v < -256) v = -256;
-                if (v > 255) v = 255;
-            }
-            g_mb16.y[row][col + x] = (int16_t)v;
-        }
-    }
-}
-
-void store_chroma_block(int16_t (*plane)[8], const double* px, bool intra) {
-    for (int i = 0; i < 8; ++i) {
-        for (int x = 0; x < 8; ++x) {
-            long v = std::lround(px[i * 8 + x]);
-            if (intra) {
-                if (v < 0) v = 0;
-                if (v > 255) v = 255;
-            } else {
-                if (v < -256) v = -256;
-                if (v > 255) v = 255;
-            }
-            plane[i][x] = (int16_t)v;
-        }
-    }
-}
-
 void take_snapshot();
 
 /* The scan below is committed rather than replayed, so a stall inside it
  * rewinds to the byte it had reached and not to the BDEC that started it.
  * compact_in moves the cursor, so the snapshot is taken after it. */
-void commit_scan() {
+void commit() {
     compact_in();
     take_snapshot();
 }
@@ -1243,7 +1204,7 @@ bool bdec_tail_scan() {
             size_t misalign = g_in_pos & 7;
             if (misalign) {
                 advance_bits(8 - misalign);
-                commit_scan();
+                commit();
             }
         }
     }
@@ -1257,7 +1218,7 @@ bool bdec_tail_scan() {
                 break;
             }
             advance_bits(8);
-            commit_scan();
+            commit();
         }
         /* The break above sets ECD or SCD from bits it did not consume, so
          * a retry that re-enters the loop reads the same 24 bits and sets
@@ -1306,7 +1267,7 @@ bool exec_bdec(uint32_t val) {
     uint32_t cbp = 0x3F;
     if (!mbi) {
         int len;
-        int idx = vlc_decode(kCbp, &len);
+        int idx = vlc_decode(kCbp, kCbpAt, &len);
         if (idx == -2) { g_underflow = true; return false; }
         if (idx < 0) {
             g_ecd = true;
@@ -1316,7 +1277,7 @@ bool exec_bdec(uint32_t val) {
         cbp = (uint32_t)kCbp[idx].val;
     }
 
-    double px[64];
+    const int lo = mbi ? 0 : -256;
     for (int b = 0; b < 6; ++b) {
         if (!(cbp & (0x20u >> b))) continue;
         std::memset(g_dct, 0, sizeof(g_dct));
@@ -1324,8 +1285,8 @@ bool exec_bdec(uint32_t val) {
             /* DC coefficient: size VLC + differential. */
             int len;
             int idx;
-            if (b < 4) idx = vlc_decode(kDcLuma, &len);
-            else idx = vlc_decode(kDcChroma, &len);
+            if (b < 4) idx = vlc_decode(kDcLuma, kDcLumaAt, &len);
+            else idx = vlc_decode(kDcChroma, kDcChromaAt, &len);
             if (idx == -2) { g_underflow = true; return false; }
             if (idx < 0) {
                 g_ecd = true;
@@ -1343,22 +1304,20 @@ bool exec_bdec(uint32_t val) {
             g_dcpred[cc] += diff;
             g_dct[0] = (int16_t)(g_dcpred[cc] << (3 - ctrl_idp()));
         }
-        bool any_ac = false;
-        if (!decode_block_coeffs(mbi, qscale, &any_ac)) {
+        uint64_t written = 1; /* the DC, zero or not */
+        if (!decode_block_coeffs(mbi, qscale, &written)) {
             if (!g_ecd) return false; /* input underflow: rewind and retry */
             bdec_error("DCT coefficient");
             return true;
         }
-        if (any_ac) {
-            idct8x8(g_dct, px);
-        } else {
-            /* DC-only block: the IDCT is a constant dc/8. */
-            double c = g_dct[0] / 8.0;
-            for (int i = 0; i < 64; ++i) px[i] = c;
+        int16_t* dst = b == 4 ? g_mb16.cb[0] : g_mb16.cr[0];
+        ptrdiff_t stride = 8;
+        if (b < 4) {
+            dst = &g_mb16.y[dt ? b >> 1 : (b >> 1) * 8][(b & 1) * 8];
+            stride = dt ? 32 : 16;
         }
-        if (b < 4) store_luma_block(b, dt, px, mbi);
-        else if (b == 4) store_chroma_block(g_mb16.cb, px, mbi);
-        else store_chroma_block(g_mb16.cr, px, mbi);
+        if (written != 1) ipu_idct_store(g_idct, g_dct, written, lo, dst, stride);
+        else ipu_dc_store(g_dct[0], lo, dst, stride);
     }
 
     g_cbp_reg = cbp;
@@ -1391,7 +1350,7 @@ bool exec_vdec(uint32_t val) {
     switch (tbl) {
         case 0: { /* macroblock address increment */
             int len;
-            int idx = vlc_decode(kMbai, &len);
+            int idx = vlc_decode(kMbai, kMbaiAt, &len);
             if (idx == -2) return false;
             if (idx >= 0) {
                 if (kMbai[idx].val == 0x22 && !ctrl_mp1()) {
@@ -1406,11 +1365,11 @@ bool exec_vdec(uint32_t val) {
             int pct = ctrl_pct() ? ctrl_pct() : 1;
             int len;
             if (pct == 1) {
-                int idx = vlc_decode(kMbtI, &len);
+                int idx = vlc_decode(kMbtI, kMbtIAt, &len);
                 if (idx == -2) return false;
                 if (idx >= 0) result = (uint32_t)kMbtI[idx].val;
             } else if (pct == 2) {
-                int idx = vlc_decode(kMbtP, &len);
+                int idx = vlc_decode(kMbtP, kMbtPAt, &len);
                 if (idx == -2) return false;
                 if (idx >= 0) {
                     uint32_t modes = (uint32_t)kMbtP[idx].val;
@@ -1420,7 +1379,7 @@ bool exec_vdec(uint32_t val) {
                     result = modes;
                 }
             } else if (pct == 3) {
-                int idx = vlc_decode(kMbtB, &len);
+                int idx = vlc_decode(kMbtB, kMbtBAt, &len);
                 if (idx == -2) return false;
                 if (idx >= 0) {
                     uint32_t modes = (uint32_t)kMbtB[idx].val | MB_MC_FRAME;
@@ -1439,7 +1398,7 @@ bool exec_vdec(uint32_t val) {
                 result = 0x00010000; /* value 0, length 1 */
             } else {
                 int len;
-                int idx = vlc_decode(kMotion, &len);
+                int idx = vlc_decode(kMotion, kMotionAt, &len);
                 if (idx == -2) return false;
                 if (idx > 0) { /* idx 0 is the '1' code, handled above */
                     int32_t mag = kMotion[idx].val;
@@ -1453,7 +1412,7 @@ bool exec_vdec(uint32_t val) {
         }
         default: { /* dmvector */
             int len;
-            int idx = vlc_decode(kDmv, &len);
+            int idx = vlc_decode(kDmv, kDmvAt, &len);
             if (idx == -2) return false;
             if (idx >= 0) {
                 result = (uint32_t)(int32_t)kDmv[idx].val | ((uint32_t)len << 16);
@@ -1470,39 +1429,6 @@ bool exec_vdec(uint32_t val) {
 }
 
 /* ---- CSC ----------------------------------------------------------------- */
-
-/* Documented integer BT.601 conversion of the IPU (EE User's Manual):
- * Y coefficient 0x95, R/Cr 0xCC, G/Cr -0x68, G/Cb -0x32, B/Cb 0x102,
- * biases 16 (Y) and 128 (C), >>6 then rounded >>1. Alpha is 0x80 before
- * thresholding. */
-void csc_one_mb(const MacroBlock8* mb, uint8_t* rgb_out /* 1024 bytes */) {
-    for (int yy = 0; yy < 16; ++yy) {
-        for (int xx = 0; xx < 16; ++xx) {
-            int ylev = mb->y[yy][xx] - 16;
-            if (ylev < 0) ylev = 0;
-            int lum = (0x95 * ylev) >> 6;
-            int cr = mb->cr[yy >> 1][xx >> 1] - 128;
-            int cb = mb->cb[yy >> 1][xx >> 1] - 128;
-            int r = (lum + ((0xCC * cr) >> 6) + 1) >> 1;
-            int g = (lum + ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6) + 1) >> 1;
-            int b = (lum + ((0x102 * cb) >> 6) + 1) >> 1;
-            r = r < 0 ? 0 : (r > 255 ? 255 : r);
-            g = g < 0 ? 0 : (g > 255 ? 255 : g);
-            b = b < 0 ? 0 : (b > 255 ? 255 : b);
-            int a = 0x80;
-            if (g_th[0] > 0 && r < g_th[0] && g < g_th[0] && b < g_th[0]) {
-                r = g = b = a = 0;
-            } else if (g_th[1] > 0 && r < g_th[1] && g < g_th[1] && b < g_th[1]) {
-                a = 0x40;
-            }
-            uint8_t* p = rgb_out + (yy * 16 + xx) * 4;
-            p[0] = (uint8_t)r;
-            p[1] = (uint8_t)g;
-            p[2] = (uint8_t)b;
-            p[3] = (uint8_t)a;
-        }
-    }
-}
 
 /* Macroblocks of the current CSC that are already converted and pushed.
  * CSC is the one command whose input dwarfs the FIFO: the retail player
@@ -1550,21 +1476,30 @@ bool exec_csc(uint32_t val) {
             "720x480 (1350 macroblocks per frame) and 720x576 (1620); the run's display option "
             "picks which, and the library splits a frame into runs of at most 1023", mbc);
     }
-    MacroBlock8 mb;
+    IpuMacroBlock8 mb;
     uint8_t rgb[1024];
     for (; g_csc_done < mbc; ++g_csc_done) {
         /* Input follows the bitstream position (normally byte aligned) and
-         * is taken a byte at a time: a macroblock is 24 quadwords, three
-         * times what the input FIFO holds, so the decoder has to drain the
-         * FIFO as it goes and let the DMA refill behind it. */
-        for (size_t i = 0; i < sizeof(mb); ++i) {
+         * is taken as it comes: a macroblock is 24 quadwords, three times
+         * what the input FIFO holds, so the decoder has to drain the FIFO as
+         * it goes and let the DMA refill behind it. */
+        for (size_t i = 0; i < sizeof(mb);) {
             if (!ensure_bits(8)) return false;
-            ((uint8_t*)&mb)[i] = (uint8_t)get_bits(8);
+            uint8_t* dst = (uint8_t*)&mb + i;
+            size_t n = 1;
+            if (g_in_pos & 7) {
+                *dst = (uint8_t)peek_bits(8);
+            } else {
+                n = std::min(sizeof(mb) - i, avail_bits() / 8);
+                std::memcpy(dst, g_in.data() + g_in_pos / 8, n);
+            }
+            advance_bits(n * 8);
+            i += n;
         }
-        csc_one_mb(&mb, rgb);
+        ipu_csc_mb(mb, g_th[0], g_th[1], rgb);
         out_push(rgb, sizeof(rgb));
         /* Committed: a stall inside the next macroblock rewinds to here. */
-        take_snapshot();
+        commit();
         drain_ch3(); /* as above: ch3 is not gated on command completion */
     }
     return true;
@@ -1693,7 +1628,6 @@ void restore_snapshot() {
 
 void run_pending() {
     if (!g_busy) return;
-    idct_init();
     restore_snapshot();
     g_underflow = false;
     g_ecd = false;
@@ -1832,7 +1766,6 @@ uint64_t g_busy_polls = 0;
 void rt_ipu_dma_kick(int ch) {
     RT_PROF_ZONE(RT_PROF_IPU);
     bind_regs();
-    idct_init();
     if (ch == 4) {
         ++g_to.kicks;
         if (g_to.active) {
@@ -1993,7 +1926,6 @@ void rt_ipu_dma_resume() {
         g_cur_cmd, g_busy ? "still pending" : "done");
     if (!g_to.active && !g_from.active) return;
     RT_PROF_ZONE(RT_PROF_IPU);
-    idct_init();
     /* Says which channel is still running, because "the toIPU walk" with
      * ch4 already complete sent one diagnosis down the wrong path. */
     static uint64_t n = 0;
@@ -2093,8 +2025,7 @@ bool rt_ipu_mmio_write(uint32_t addr, uint64_t v) {
     switch (addr) {
         case 0x10002000: /* IPU_CMD */
             bind_regs();
-            idct_init();
-            cmd_write((uint32_t)v);
+                    cmd_write((uint32_t)v);
             return true;
         case 0x10002010: { /* IPU_CTRL: bits 16-26 stored (18-19 reserved), RST acts */
             uint32_t nv = (uint32_t)v;
@@ -2138,9 +2069,7 @@ void rt_ipu_fifo_feed(const uint8_t* qw16) {
                 "hardware would stall the store [#%" PRIu64 "]", walk_qw(), full);
         }
     }
-    size_t base = g_in.size();
-    g_in.resize(base + 16);
-    std::memcpy(g_in.data() + base, qw16, 16);
+    std::memcpy(g_in.append(16), qw16, 16);
     if (rt_trace() || is_pow2(++n)) {
         rt_log_debug("ipu", "toIPU FIFO qword store (input now %zu bits) [#%" PRIu64 "]", avail_bits(), n);
     }
@@ -2150,9 +2079,7 @@ void rt_ipu_fifo_feed(const uint8_t* qw16) {
 /* ---- selftest hooks (used by hw/ipu_selftest.cpp only) ------------------- */
 
 void rt_ipu_test_feed(const uint8_t* data, size_t len) {
-    size_t base = g_in.size();
-    g_in.resize(base + len);
-    std::memcpy(g_in.data() + base, data, len);
+    std::memcpy(g_in.append(len), data, len);
 }
 
 size_t rt_ipu_test_out_avail() { return out_avail(); }
