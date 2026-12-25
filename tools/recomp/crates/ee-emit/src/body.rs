@@ -33,6 +33,7 @@ use r5900_decode::Insn;
 
 use crate::entry_hooks::EntryHooks;
 use crate::flow::{classify, is_control, Flow};
+use crate::need::{needs_flags, Need};
 use crate::ops::{self, ru32, OpStats};
 
 /// One function inside a group.
@@ -209,6 +210,8 @@ pub fn emit_group(g: &Group<'_>, r: &Resolver<'_>) -> Result<(String, GroupStats
 
     // ---- bodies ------------------------------------------------------------
     let mut temp = 0usize;
+    let insns: Vec<&[Insn]> = g.members.iter().map(|m| m.insns).collect();
+    let mut known = Need::all(needs_flags(&insns)?);
     for (mi, m) in g.members.iter().enumerate() {
         let _ = writeln!(out, "/* -- F_{} 0x{:X}..0x{:X} -- */", m.ident, m.vram, m.end);
         let mut reachable = true;
@@ -220,6 +223,7 @@ pub fn emit_group(g: &Group<'_>, r: &Resolver<'_>) -> Result<(String, GroupStats
             if labels.contains(&vram) {
                 let _ = writeln!(out, "L_{vram:08X}: ;");
                 reachable = true;
+                known.forget();
             }
             if multi && vram == m.vram {
                 // Every entry path into this member arrives at the label
@@ -233,7 +237,7 @@ pub fn emit_group(g: &Group<'_>, r: &Resolver<'_>) -> Result<(String, GroupStats
             }
             let fl = classify(insn);
             if matches!(fl, Flow::Normal) {
-                let s = ops::emit_stmt(insn, &mut st.ops)?;
+                let s = ops::emit_stmt(insn, &mut st.ops, &mut known)?;
                 if !s.is_empty() {
                     out.push_str(&s);
                     out.push('\n');
@@ -259,8 +263,21 @@ pub fn emit_group(g: &Group<'_>, r: &Resolver<'_>) -> Result<(String, GroupStats
                 );
             }
             let slot_vram = slot.vram;
-            let slot_stmt = ops::emit_stmt(slot, &mut st.ops)?;
             let slot_labeled = labels.contains(&slot_vram);
+            if slot_labeled {
+                known.forget();
+            }
+            let before_slot = known.clone();
+            let slot_stmt = ops::emit_stmt(slot, &mut st.ops, &mut known)?;
+            match fl {
+                // A likely branch not taken skips its slot.
+                Flow::Branch { cond: Some(_), likely: true, .. } => known = before_slot,
+                Flow::Branch { cond: Some(_), .. } => {}
+                _ => known.forget(),
+            }
+            if slot_labeled {
+                known.forget();
+            }
             st.insns += 2;
             st.delay_slots += 1;
 

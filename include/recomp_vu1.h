@@ -173,6 +173,7 @@ RC_INLINE rc_vf rc_vf_blend(rc_vf o, rc_vf n, int mask) {
         RC_VF_BLEND(0x5); RC_VF_BLEND(0x6); RC_VF_BLEND(0x7); RC_VF_BLEND(0x8);
         RC_VF_BLEND(0x9); RC_VF_BLEND(0xA); RC_VF_BLEND(0xB); RC_VF_BLEND(0xC);
         RC_VF_BLEND(0xD); RC_VF_BLEND(0xE);
+    case 0: return o;
     default: return n;
     }
 #undef RC_VF_BLEND

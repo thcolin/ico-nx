@@ -14,6 +14,7 @@ use anyhow::Result;
 use r5900_decode::{Insn, Operand};
 
 use crate::cop2::{self, AccFmac, Cop2, Fmac, Sel};
+use crate::need::Need;
 
 /// Per-emission-run statistics owned by the caller.
 #[derive(Debug, Default, Clone)]
@@ -197,8 +198,9 @@ fn mult_like(helper: &str, pipe: usize, rd: u8, rs: u8, rt: u8) -> String {
 }
 
 /// Emit one straight-line instruction as a C statement. Returns an empty
-/// string for architectural no-ops.
-pub fn emit_stmt(insn: &Insn, st: &mut OpStats) -> Result<String> {
+/// string for architectural no-ops. `known` is what holds before it, and is
+/// moved past it.
+pub fn emit_stmt(insn: &Insn, st: &mut OpStats, known: &mut Need) -> Result<String> {
     let vram = insn.vram;
     let m = match insn.mnemonic() {
         Some(m) => m,
@@ -214,7 +216,7 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats) -> Result<String> {
     // COP2 macro ops all start with 'v'; no integer mnemonic does.
     if cop2::is_cop2(m) {
         return Ok(match cop2::parse(insn) {
-            Ok(op) => emit_cop2(&op),
+            Ok(op) => emit_cop2(&op, known),
             Err(_) => {
                 *st.unknown.entry(m.to_string()).or_insert(0) += 1;
                 format!("#error \"unknown mnemonic {m}\"")
@@ -666,6 +668,7 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats) -> Result<String> {
         "lwc1" => {
             let f = fpr(ops, 0);
             let (off, base) = mem(ops);
+            known.set_fpr(f, false);
             format!("ctx->f[{f}] = rc_bits2f(rc_read32({}));", addr(base, off))
         }
         "swc1" => {
@@ -679,6 +682,7 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats) -> Result<String> {
         }
         "mtc1" => {
             let (rt, fs) = (gpr(ops, 0), fpr(ops, 1));
+            known.set_fpr(fs, false);
             format!("ctx->f[{fs}] = rc_bits2f({});", ru32(rt))
         }
         "mov.s" | "neg.s" | "abs.s" => {
@@ -688,24 +692,33 @@ pub fn emit_stmt(insn: &Insn, st: &mut OpStats) -> Result<String> {
                 "neg.s" => "rc_fneg",
                 _ => "rc_fabs_",
             };
+            known.copy_fpr(fd, fs);
             format!("ctx->f[{fd}] = {h}(ctx->f[{fs}]);")
         }
-        "add.s" | "sub.s" | "mul.s" | "div.s" => {
+        "add.s" | "sub.s" | "mul.s" => {
             let (fd, fs, ft) = (fpr(ops, 0), fpr(ops, 1), fpr(ops, 2));
             let h = match m {
-                "add.s" => "rc_fadd",
-                "sub.s" => "rc_fsub",
-                "mul.s" => "rc_fmul",
-                _ => "rc_fdiv",
+                "add.s" => "rc_fadd_n",
+                "sub.s" => "rc_fsub_n",
+                _ => "rc_fmul_n",
             };
-            format!("ctx->f[{fd}] = {h}(ctx->f[{fs}], ctx->f[{ft}]);")
+            let need = known.fpu(fd, fs, ft);
+            format!("ctx->f[{fd}] = {h}(ctx->f[{fs}], ctx->f[{ft}], {need});")
+        }
+        "div.s" => {
+            let (fd, fs, ft) = (fpr(ops, 0), fpr(ops, 1), fpr(ops, 2));
+            // x / 0 gives an exponent-255 pattern.
+            known.set_fpr(fd, false);
+            format!("ctx->f[{fd}] = rc_fdiv(ctx->f[{fs}], ctx->f[{ft}]);")
         }
         "cvt.s.w" => {
             let (fd, fs) = (fpr(ops, 0), fpr(ops, 1));
+            known.set_fpr(fd, true);
             format!("ctx->f[{fd}] = rc_cvtsw((int32_t)rc_f2bits(ctx->f[{fs}]));")
         }
         "cvt.w.s" => {
             let (fd, fs) = (fpr(ops, 0), fpr(ops, 1));
+            known.set_fpr(fd, false);
             format!("ctx->f[{fd}] = rc_bits2f((uint32_t)rc_cvtws(ctx->f[{fs}]));")
         }
         "c.eq.s" | "c.lt.s" | "c.le.s" => {
@@ -738,14 +751,15 @@ fn sel_c(sel: Sel) -> String {
 }
 
 /// Emit one classified COP2 macro instruction as a helper call.
-fn emit_cop2(op: &Cop2) -> String {
+fn emit_cop2(op: &Cop2, known: &mut Need) -> String {
+    let need = known.cop2(op);
     let vu = "&ctx->vu0";
     match *op {
         Cop2::Lqc2 { ft, offset, base } => {
-            format!("rc_vu_lqc2({vu}, {ft}, {});", addr(base, offset))
+            format!("rc_v0_lqc2({vu}, {ft}, {});", addr(base, offset))
         }
         Cop2::Sqc2 { fs, offset, base } => {
-            format!("rc_vu_sqc2({vu}, {fs}, {});", addr(base, offset))
+            format!("rc_v0_sqc2({vu}, {fs}, {});", addr(base, offset))
         }
         Cop2::Qmfc2 { rt, fs } => {
             if rt == 0 {
@@ -765,44 +779,52 @@ fn emit_cop2(op: &Cop2) -> String {
             }
         }
         Cop2::Ctc2 { rt, creg } => format!("rc_vu_ctc(ctx, {creg}, {});", ru32(rt)),
-        Cop2::Fmac { family, fd, fs, ft, sel, mask } => {
-            let h = match family {
-                Fmac::Add => "rc_vu_add",
-                Fmac::Sub => "rc_vu_sub",
-                Fmac::Mul => "rc_vu_mul",
-                Fmac::Madd => "rc_vu_madd",
-                Fmac::Msub => "rc_vu_msub",
-                Fmac::Max => "rc_vu_max",
-                Fmac::Mini => "rc_vu_mini",
-            };
+        Cop2::Fmac { family: family @ (Fmac::Max | Fmac::Mini), fd, fs, ft, sel, mask } => {
+            let h = if family == Fmac::Max { "rc_v0_max" } else { "rc_v0_mini" };
             format!("{h}({vu}, {fd}, {fs}, {ft}, {}, 0x{mask:X});", sel_c(sel))
         }
-        Cop2::FmacAcc { family, fs, ft, sel, mask } => {
-            let h = match family {
-                AccFmac::Adda => "rc_vu_adda",
-                AccFmac::Mula => "rc_vu_mula",
-                AccFmac::Madda => "rc_vu_madda",
+        Cop2::Fmac { family, fd, fs, ft, sel, mask } => {
+            let kind = match family {
+                Fmac::Add => 0,
+                Fmac::Sub => 1,
+                Fmac::Mul => 2,
+                Fmac::Madd => 3,
+                _ => 4,
             };
-            format!("{h}({vu}, {fs}, {ft}, {}, 0x{mask:X});", sel_c(sel))
+            format!(
+                "rc_v0_fmac({vu}, {kind}, 0, {fd}, {fs}, {ft}, {}, 0x{mask:X}, {need});",
+                sel_c(sel)
+            )
         }
-        Cop2::Opmula { fs, ft } => format!("rc_vu_opmula({vu}, {fs}, {ft});"),
-        Cop2::Opmsub { fd, fs, ft } => format!("rc_vu_opmsub({vu}, {fd}, {fs}, {ft});"),
+        Cop2::FmacAcc { family, fs, ft, sel, mask } => {
+            let kind = match family {
+                AccFmac::Adda => 0,
+                AccFmac::Mula => 2,
+                AccFmac::Madda => 3,
+            };
+            format!(
+                "rc_v0_fmac({vu}, {kind}, 1, 0, {fs}, {ft}, {}, 0x{mask:X}, {need});",
+                sel_c(sel)
+            )
+        }
+        Cop2::Opmula { fs, ft } => format!("rc_v0_opmula({vu}, {fs}, {ft}, {need});"),
+        Cop2::Opmsub { fd, fs, ft } => format!("rc_v0_opmsub({vu}, {fd}, {fs}, {ft}, {need});"),
         Cop2::Ftoi { shift, ft, fs, mask } => {
-            format!("rc_vu_ftoi({vu}, {shift}, {ft}, {fs}, 0x{mask:X});")
+            format!("rc_v0_ftoi({vu}, {shift}, {ft}, {fs}, 0x{mask:X}, {need});")
         }
         Cop2::Itof { shift, ft, fs, mask } => {
-            format!("rc_vu_itof({vu}, {shift}, {ft}, {fs}, 0x{mask:X});")
+            format!("rc_v0_itof({vu}, {shift}, {ft}, {fs}, 0x{mask:X});")
         }
-        Cop2::Move { ft, fs, mask } => format!("rc_vu_move({vu}, {ft}, {fs}, 0x{mask:X});"),
-        Cop2::Mr32 { ft, fs, mask } => format!("rc_vu_mr32({vu}, {ft}, {fs}, 0x{mask:X});"),
+        Cop2::Move { ft, fs, mask } => format!("rc_v0_move({vu}, {ft}, {fs}, 0x{mask:X});"),
+        Cop2::Mr32 { ft, fs, mask } => format!("rc_v0_mr32({vu}, {ft}, {fs}, 0x{mask:X});"),
         Cop2::Div { fs, fsf, ft, ftf } => {
-            format!("rc_vu_div({vu}, {fs}, {fsf}, {ft}, {ftf});")
+            format!("rc_v0_div({vu}, {fs}, {fsf}, {ft}, {ftf}, {need});")
         }
-        Cop2::Sqrt { ft, ftf } => format!("rc_vu_sqrt({vu}, {ft}, {ftf});"),
+        Cop2::Sqrt { ft, ftf } => format!("rc_v0_sqrt({vu}, {ft}, {ftf}, {need});"),
         Cop2::Rsqrt { fs, fsf, ft, ftf } => {
-            format!("rc_vu_rsqrt({vu}, {fs}, {fsf}, {ft}, {ftf});")
+            format!("rc_v0_rsqrt({vu}, {fs}, {fsf}, {ft}, {ftf}, {need});")
         }
-        Cop2::Clipw { fs, ft } => format!("rc_vu_clipw({vu}, {fs}, {ft});"),
+        Cop2::Clipw { fs, ft } => format!("rc_v0_clipw({vu}, {fs}, {ft}, {need});"),
         Cop2::Lqi { ft, is, mask } => format!("rc_vu_lqi({vu}, {ft}, {is}, 0x{mask:X});"),
         Cop2::Lqd { ft, is, mask } => format!("rc_vu_lqd({vu}, {ft}, {is}, 0x{mask:X});"),
         Cop2::Sqi { fs, it, mask } => format!("rc_vu_sqi({vu}, {fs}, {it}, 0x{mask:X});"),

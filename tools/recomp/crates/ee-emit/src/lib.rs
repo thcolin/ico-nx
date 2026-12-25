@@ -12,6 +12,7 @@ pub mod cop2;
 pub mod entry_hooks;
 mod flow;
 mod names;
+mod need;
 mod ops;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,7 +34,7 @@ pub use entry_hooks::EntryHooks;
 /// outside the measured coverage or is only routed (`rt_unimplemented`).
 pub fn emit_insn(insn: &Insn) -> Result<String> {
     let mut st = ops::OpStats::default();
-    let s = ops::emit_stmt(insn, &mut st)?;
+    let s = ops::emit_stmt(insn, &mut st, &mut need::Need::all(true))?;
     if let Some((m, _)) = st.unknown.iter().next() {
         bail!("mnemonic {m} outside the measured coverage");
     }
@@ -440,7 +441,9 @@ pub fn emit_all(
                 "/* TU: {} ({:?}, vram 0x{:X}..0x{:X}) */",
                 tu.name, tu.kind, tu.vram_start, tu.vram_end
             );
-            s.push_str("#include \"ee/funcs.h\"\n\n");
+            s.push_str(
+                "#include \"ee/funcs.h\"\n#include \"recomp_vu0.h\"\n\n",
+            );
             for (_, code) in bodies {
                 s.push_str(code);
                 s.push('\n');
