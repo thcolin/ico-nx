@@ -10,6 +10,7 @@
 #define ICORECOMP_HW_GPU_H
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace gshw {
@@ -83,6 +84,9 @@ public:
     /* The image the next present() shows, as a colour target. */
     virtual uint32_t output() = 0;
     virtual void present() = 0;
+
+    /* GPU time of the last frame known to be finished, 0 if unmeasured. */
+    virtual uint64_t gpu_ns() { return 0; }
 
     /* Checking only: rows top down. Not available on the console. */
     virtual bool read_output(std::vector<uint32_t>&, uint32_t&, uint32_t&) { return false; }

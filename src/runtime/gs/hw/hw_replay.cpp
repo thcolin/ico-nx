@@ -5,6 +5,10 @@
  *
  * Writes the last picture the capture shows and prints the counters. --null
  * runs the core without a GPU, which is how its own CPU time is measured.
+ *
+ * On the Switch it is a homebrew that plays sdmc:/switch/ico-gs/test.gs in a
+ * loop on screen until + is held, and writes the same counters, GPU time
+ * included, to log.txt beside it.
  */
 #include "hw_backend.h"
 
@@ -14,11 +18,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 using namespace gshw;
 
 namespace {
 
+#ifndef __SWITCH__
 class NullGpu final : public Gpu {
     std::vector<Vertex> v = std::vector<Vertex>(1u << 18);
     std::vector<uint32_t> i = std::vector<uint32_t>(1u << 19);
@@ -33,13 +41,14 @@ class NullGpu final : public Gpu {
     uint32_t output() override { return 1; }
     void present() override {}
 };
+#endif
 
 struct Replay final : gsr::DumpSink {
     Backend* b = nullptr;
     bool stats = false;
     uint32_t frames = 0;
     Stats total{};
-    uint64_t worst = 0;
+    uint64_t worst = 0, gpu_ns = 0, pictures = 0;
 
     void gif(int path, const uint8_t* d, uint32_t qw) override { b->submit_gif(path, d, qw); }
     void priv_snapshot(const uint64_t* lo, const uint64_t* hi) override {
@@ -62,11 +71,37 @@ struct Replay final : gsr::DumpSink {
         uint64_t* to = (uint64_t*)&total;
         for (size_t i = 0; i < sizeof(Stats) / 8; ++i) to[i] += from[i];
         if (s.cpu_ns > worst) worst = s.cpu_ns;
+        if (s.draws) { gpu_ns += b->gpu().gpu_ns(); ++pictures; }
     }
 };
 
 } // namespace
 
+#ifdef __SWITCH__
+int main() {
+    if (!std::freopen("sdmc:/switch/ico-gs/log.txt", "w", stdout)) return 1;
+    dup2(fileno(stdout), fileno(stderr));
+    PadState pad;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&pad);
+    {
+        auto backend = make_backend(make_deko3d_gpu(nwindowGetDefault(), 1280, 720), Config{});
+        while (appletMainLoop()) {
+            padUpdate(&pad);
+            if (padGetButtons(&pad) & HidNpadButton_Plus) break;
+            Replay r;
+            r.b = backend.get();
+            char err[256];
+            if (!gsr::dump_parse("sdmc:/switch/ico-gs/test.gs", r, err, sizeof err, nullptr)) { std::printf("%s\n", err); break; }
+            if (r.frames < 3) break;
+            Replay::line("mean", r.total, r.frames - 2);
+            std::printf("worst field %.2f ms CPU, GPU %.2f ms per picture drawn\n", r.worst / 1e6, r.gpu_ns / 1e6 / (r.pictures ? r.pictures : 1));
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+#else
 int main(int argc, char** argv) {
     const char* dump = nullptr; const char* out = nullptr;
     Config cfg;
@@ -101,3 +136,4 @@ int main(int argc, char** argv) {
     }
     return ok ? 0 : 1;
 }
+#endif

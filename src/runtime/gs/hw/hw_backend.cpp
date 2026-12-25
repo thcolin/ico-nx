@@ -1107,6 +1107,7 @@ private:
             if (!t) return false;
             d.tex[0] = t->gpu; sw = (float)(1u << tw); sh = (float)(1u << th);
         }
+        if (m_vn + 4 > m_stream.vcap || m_in + 6 > m_stream.icap) { m_stream = m_gpu->next_stream(); m_vn = m_in = 0; }
         d.color = m_gpu->output();
         d.sampler = sampler_index(true, true, true, GS_FILT_LINEAR);
         float ow = (float)m_cfg.out_w, oh = (float)m_cfg.out_h, x0 = 0, x1 = ow;
@@ -1122,7 +1123,6 @@ private:
         d.u.func[1] = 1; /* decal, opaque */
         d.u.size[0] = ow; d.u.size[1] = oh;
         const uint32_t base_v = m_vn, first = m_in;
-        if (m_vn + 4 > m_stream.vcap || m_in + 6 > m_stream.icap) return false;
         for (int k = 0; k < 4; ++k)
             m_stream.v[m_vn++] = Vertex{k & 1 ? x1 : x0, k >> 1 ? y1 : 0, 0, 0x80808080, k & 1 ? w / sw : 0, k >> 1 ? h / sh : 0, 1};
         static const uint8_t kQuad[6] = {0, 1, 2, 2, 1, 3};
