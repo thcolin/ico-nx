@@ -252,6 +252,21 @@ void feed_vif1(uint32_t addr, uint32_t qwc, bool spr, uint32_t guest_addr) {
     rt_vif1_feed(reinterpret_cast<const uint32_t*>(src), qwc * 4, guest_addr);
 }
 
+/* RAM to or from the scratchpad, whose address wraps at 16 KB. */
+void copy_spr(uint32_t ram, uint32_t sadr, uint32_t qwc, bool to_spr) {
+    uint8_t* r = (ram >> 31) ? nullptr : const_cast<uint8_t*>(dma_span(ram, qwc, false));
+    uint8_t* s = const_cast<uint8_t*>(dma_span(sadr, qwc, true));
+    if (r && s) {
+        std::memcpy(to_spr ? s : r, to_spr ? r : s, (size_t)qwc * 16);
+        return;
+    }
+    for (uint32_t q = 0; q < qwc; ++q) {
+        r = dma_ptr(ram + q * 16, false);
+        s = dma_ptr((sadr + q * 16) & 0x3FFF, true);
+        std::memcpy(to_spr ? s : r, to_spr ? r : s, 16);
+    }
+}
+
 /* ---- peripheral sinks ---------------------------------------------------- */
 
 /* addr/spr name where the payload is read from; for ch9 the payload is
@@ -264,6 +279,11 @@ void sink_payload(int ch, Channel& c, uint32_t addr, uint32_t qwc, bool spr, std
          * Source chain reaches here the same way normal mode does, only with
          * the source address coming from a tag instead of MADR (EE User's
          * Manual, DMAC chapter, toSPR channel; ps2tek "DMAC", D9_SADR). */
+        if (!spr) {
+            copy_spr(addr, c.sadr & 0x3FFF, qwc, true);
+            c.sadr = (c.sadr + qwc * 16) & 0x3FFF;
+            return;
+        }
         for (uint32_t q = 0; q < qwc; ++q) {
             std::memcpy(dma_ptr(c.sadr & 0x3FFF, true), dma_ptr(addr + q * 16, spr), 16);
             c.sadr = (c.sadr + 16) & 0x3FFF;
@@ -290,7 +310,9 @@ const char* tag_id_name(uint32_t id) {
 void run_source_chain(int ch, Channel& c) {
     const bool tte = (c.chcr >> 6) & 1;
     const bool tie = (c.chcr >> 7) & 1;
-    std::vector<uint8_t> gif_accum;
+    /* Kept from one kick to the next: a movie picture is 1.3 MB of it. */
+    static std::vector<uint8_t> gif_accum;
+    gif_accum.clear();
     uint32_t tags = 0, total_qw = 0;
     /* ASP field of CHCR (bits 4-5) is the live stack depth. */
     uint32_t asp = (c.chcr >> 4) & 3;
@@ -423,9 +445,13 @@ void run_normal(int ch, Channel& c) {
     bool spr = (c.madr & 0x80000000u) != 0;
     switch (ch) {
         case 2: {
-            std::vector<uint8_t> gif_accum;
-            sink_payload(ch, c, c.madr, qwc, spr, gif_accum);
-            if (!gif_accum.empty()) rt_gif_submit(2, gif_accum.data(), (uint32_t)(gif_accum.size() / 16));
+            const uint8_t* src = dma_span(c.madr, qwc, spr);
+            std::vector<uint8_t> buf;
+            if (!src) {
+                gather(buf, c.madr, qwc, spr);
+                src = buf.data();
+            }
+            if (qwc) rt_gif_submit(2, src, qwc);
             break;
         }
         case 8: { /* fromSPR: SADR (scratchpad) -> MADR (RAM), optional interleave */
@@ -435,11 +461,9 @@ void run_normal(int ch, Channel& c) {
             uint32_t left = qwc, m = c.madr, s = c.sadr;
             while (left) {
                 uint32_t burst = (mode == 2 && tqwc) ? (left < tqwc ? left : tqwc) : left;
-                for (uint32_t q = 0; q < burst; ++q) {
-                    std::memcpy(dma_ptr(m, false), dma_ptr(s & 0x3FFF, true), 16);
-                    m += 16;
-                    s = (s + 16) & 0x3FFF;
-                }
+                copy_spr(m, s & 0x3FFF, burst, false);
+                m += burst * 16;
+                s = (s + burst * 16) & 0x3FFF;
                 left -= burst;
                 if (mode == 2 && left) m += sqwc * 16;
             }
@@ -454,11 +478,9 @@ void run_normal(int ch, Channel& c) {
             uint32_t left = qwc, m = c.madr, s = c.sadr;
             while (left) {
                 uint32_t burst = (mode == 2 && tqwc) ? (left < tqwc ? left : tqwc) : left;
-                for (uint32_t q = 0; q < burst; ++q) {
-                    std::memcpy(dma_ptr(s & 0x3FFF, true), dma_ptr(m, false), 16);
-                    m += 16;
-                    s = (s + 16) & 0x3FFF;
-                }
+                copy_spr(m, s & 0x3FFF, burst, true);
+                m += burst * 16;
+                s = (s + burst * 16) & 0x3FFF;
                 left -= burst;
                 if (mode == 2 && left) m += sqwc * 16;
             }

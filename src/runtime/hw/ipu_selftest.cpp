@@ -50,6 +50,7 @@
  * scheduler/INTC/DMAC symbols ipu.cpp expects.
  */
 #include "hw.h"
+#include "ipu_kernels.h"
 
 #include "../video_mode.h"
 
@@ -86,6 +87,8 @@ bool rt_dmac_suspended() { return false; }
  * the test's own chain builder already knows every tag it wrote. */
 void rt_dmac_record_tag(int, uint32_t, uint32_t, uint32_t, uint32_t) {}
 void rt_dmac_dump_recent_tags(int) {}
+/* loader.cpp patches the ELF image in RAM and nothing else. */
+void rt_mmio_write32(uint32_t, uint32_t) {}
 
 uint32_t* rt_dmac_ipu_reg(int ch, int which) {
     static uint32_t dummy[2][4];
@@ -1518,6 +1521,125 @@ void register_access_benchmark(const std::vector<uint8_t>& es) {
     g_dma = false;
 }
 
+/* ---- arithmetic kernels against their definitions ------------------------
+ *
+ * hw/ipu_kernels.h is SIMD; what follows is the plain form of the same
+ * operations, as ISO/IEC 13818-2 Annex A and the EE User's Manual give them. */
+
+void idct_reference(const int16_t in[64], int lo, int16_t out[64]) {
+    static double mat[8][8]; /* [x][u] */
+    static const bool init = [] {
+        for (int x = 0; x < 8; ++x)
+            for (int u = 0; u < 8; ++u)
+                mat[x][u] = 0.5 * (u == 0 ? 1.0 / std::sqrt(2.0) : 1.0) *
+                    std::cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0);
+        return true;
+    }();
+    (void)init;
+    double tmp[64];
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            double s = 0;
+            for (int u = 0; u < 8; ++u) s += mat[x][u] * in[y * 8 + u];
+            tmp[y * 8 + x] = s;
+        }
+    for (int x = 0; x < 8; ++x)
+        for (int y = 0; y < 8; ++y) {
+            double s = 0;
+            for (int v = 0; v < 8; ++v) s += mat[y][v] * tmp[v * 8 + x];
+            const long r = std::lround(s);
+            out[y * 8 + x] = (int16_t)(r < lo ? lo : (r > 255 ? 255 : r));
+        }
+}
+
+void csc_reference(const IpuMacroBlock8& mb, int th0, int th1, uint8_t* out) {
+    auto clamp8 = [](int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); };
+    for (int yy = 0; yy < 16; ++yy) {
+        for (int xx = 0; xx < 16; ++xx) {
+            const int ylev = mb.y[yy][xx] < 16 ? 0 : mb.y[yy][xx] - 16;
+            const int lum = (0x95 * ylev) >> 6;
+            const int cr = mb.cr[yy >> 1][xx >> 1] - 128, cb = mb.cb[yy >> 1][xx >> 1] - 128;
+            int r = clamp8((lum + ((0xCC * cr) >> 6) + 1) >> 1);
+            int g = clamp8((lum + ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6) + 1) >> 1);
+            int b = clamp8((lum + ((0x102 * cb) >> 6) + 1) >> 1);
+            int a = 0x80;
+            if (r < th0 && g < th0 && b < th0) r = g = b = a = 0;
+            else if (r < th1 && g < th1 && b < th1) a = 0x40;
+            uint8_t* p = out + (yy * 16 + xx) * 4;
+            p[0] = (uint8_t)r;
+            p[1] = (uint8_t)g;
+            p[2] = (uint8_t)b;
+            p[3] = (uint8_t)a;
+        }
+    }
+}
+
+void kernels_check() {
+    uint32_t seed = 1;
+    auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    const IpuIdct idct;
+    const int kBlocks = 400000;
+    int ties = 0;
+    for (int n = 0; n < kBlocks; ++n) {
+        int16_t in[64] = {0}, got[8 * 32], want[64];
+        uint64_t written = 1;
+        /* Every other block keeps to frequencies 0 and 4, whose products are
+         * multiples of 1/8: that is where the sums fall on exact halves. */
+        const bool tie = n & 1;
+        const int amp = 1 << (rnd() % 12);
+        for (int k = tie ? 4 : 1 + (int)(rnd() % 64); k > 0; --k) {
+            const int at = tie ? (int)((rnd() & 1) * 4 + (rnd() & 1) * 32) : (int)(rnd() % 64);
+            in[at] = (int16_t)((int)(rnd() % (2 * amp + 1)) - amp);
+            written |= 1ull << at;
+        }
+        ties += tie;
+        const int lo = (rnd() & 1) ? -256 : 0;
+        const ptrdiff_t stride = 8 << (rnd() % 3);
+        ipu_idct_store(idct, in, written, lo, got, stride);
+        idct_reference(in, lo, want);
+        for (int i = 0; i < 64; ++i) {
+            if (got[(i >> 3) * stride + (i & 7)] == want[i]) continue;
+            rt_fatal("selftest", nullptr, "IDCT block %d sample %d: %d, the definition gives %d",
+                n, i, got[(i >> 3) * stride + (i & 7)], want[i]);
+        }
+    }
+    for (int dc = -32768; dc < 32768; ++dc) {
+        int16_t got[64];
+        for (int lo : {-256, 0}) {
+            ipu_dc_store(dc, lo, got, 8);
+            const long r = std::lround(dc / 8.0);
+            const long want = r < lo ? lo : (r > 255 ? 255 : r);
+            if (got[0] != want || got[63] != want) {
+                rt_fatal("selftest", nullptr, "DC %d gives %d, not %ld", dc, got[0], want);
+            }
+        }
+    }
+    /* Every luma against every chroma pair, then random thresholds. */
+    IpuMacroBlock8 mb;
+    uint8_t got[1024], want[1024];
+    uint32_t at = 0;
+    const int kPlain = 65536, kThresholds = 65536;
+    for (int n = 0; n < kPlain + kThresholds; ++n) {
+        for (int yy = 0; yy < 16; ++yy)
+            for (int xx = 0; xx < 16; ++xx)
+                mb.y[yy][xx] = (uint8_t)((n >> 10) * 4 + (yy & 1) * 2 + (xx & 1));
+        for (int i = 0; i < 64; ++i, ++at) {
+            mb.cb[i >> 3][i & 7] = (uint8_t)at;
+            mb.cr[i >> 3][i & 7] = (uint8_t)(at >> 8);
+        }
+        int th0 = 0, th1 = 0;
+        if (n >= kPlain) { th0 = (int)(rnd() % 512); th1 = (int)(rnd() % 512); }
+        ipu_csc_mb(mb, (uint16_t)th0, (uint16_t)th1, got);
+        csc_reference(mb, th0, th1, want);
+        if (std::memcmp(got, want, sizeof(got)) != 0) {
+            rt_fatal("selftest", nullptr, "CSC macroblock %d (thresholds %d, %d) differs from the definition",
+                n, th0, th1);
+        }
+    }
+    rt_log_info("selftest", "kernels: %d IDCT blocks (%d on exact halves), every DC and every colour match "
+        "their definitions", kBlocks, ties);
+}
+
 } // namespace
 
 int main() {
@@ -1526,6 +1648,7 @@ int main() {
     rt_log_set_initial_level(RT_LOG_INFO);
 
     rt_log_info("selftest", "IPU selftest starting");
+    kernels_check();
     rt_iso_mount();
 
     std::vector<uint8_t> es;
