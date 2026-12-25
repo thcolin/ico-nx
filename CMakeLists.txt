@@ -724,6 +724,14 @@ if(EXISTS "${GENERATED_DIR}")
         # together with an ISA change that makes fusion correct.
         if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(generated PRIVATE -fno-strict-aliasing -ffp-contract=off)
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+                target_compile_options(generated PRIVATE -msse4.1)
+            endif()
+            # x * 1.0f and x - 0.0f are not x when x is a denormal the FPU
+            # flushes. GCC keeps the operation only under this flag.
+            if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+                target_compile_options(generated PRIVATE -fsignaling-nans)
+            endif()
         elseif(MSVC)
             # /fp:precise still permits FMA contraction on recent MSVC;
             # /fp:contract- (VS2022+) forbids it, matching -ffp-contract=off.

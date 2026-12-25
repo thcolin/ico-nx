@@ -29,20 +29,17 @@
  *     exactly as the previous run stored it at its E-bit stop.
  *
  * Overlay layout (see rt_vu1_window_page):
- *   Vu1State::mem sits at byte offset 604 inside the struct (fixed by the
- *   ABI header). To make window_base + 0xC000 == state->mem while keeping
- *   the struct 16-byte aligned, the window base is placed at raw + 12 in a
- *   16-aligned raw allocation. Guest-aligned accesses through the window
- *   therefore map to host addresses that are only 4-byte aligned; that is
- *   fine because every guest access goes through the memcpy-based
- *   rc_readN/rc_writeN helpers (recomp_ops.h).
+ *   Vu1State::mem sits at a multiple of 16 inside the struct, so placing the
+ *   struct at window_base + 0xC000 - offsetof(mem) in a 16-aligned
+ *   allocation makes window_base + 0xC000 == state->mem and keeps both the
+ *   struct and the window aligned.
  *
  * Documented deviations:
  *   - The window's micro1 region (+0x8000..+0xBFFF) is plain memory, NOT
  *     the micro shadow used for hashing: VU1 microcode is uploaded via
- *     VIF1 MPG in this game, and its top 604 bytes alias the Vu1State
+ *     VIF1 MPG in this game, and its top 608 bytes alias the Vu1State
  *     header. Direct EE stores into 0x11008000+ would bypass hashing (and
- *     the top 604 bytes would clobber VU1 registers); the boot log shows
+ *     the top 608 bytes would clobber VU1 registers); the boot log shows
  *     no such access. micro0/data0 (+0x0..+0x7FFF) are plain flat memory
  *     as in P1.
  */
@@ -73,7 +70,7 @@ namespace {
 
 constexpr uint32_t kVuDataBytes = 16384;
 constexpr uint32_t kVuDataQw = kVuDataBytes / 16;
-constexpr uint32_t kWindowSkew = 12; /* offsetof(Vu1State, mem) % 16 */
+static_assert(offsetof(Vu1State, mem) % 16 == 0, "VU1 data memory must be 16-byte aligned");
 
 uint8_t* g_window = nullptr;  /* 64 KB guest-visible window base */
 Vu1State* g_vu1 = nullptr;
@@ -164,16 +161,9 @@ void capture_state(const Vu1State* vu, uint32_t hash) {
 
 uint8_t* rt_vu1_window_page() {
     if (!g_window) {
-        /* Room for the 64 KB window at raw+12 plus the Vu1State tail
-         * padding (4 bytes past the window end). */
-        const size_t raw_size = 0x10020;
-        void* raw = rt_aligned_zalloc(16, raw_size);
-        if (!raw) rt_fatal("vu1", nullptr, "rt_aligned_zalloc(%zu) for VU window failed", raw_size);
-        g_window = static_cast<uint8_t*>(raw) + kWindowSkew;
+        g_window = static_cast<uint8_t*>(rt_aligned_zalloc(16, 0x10000));
+        if (!g_window) rt_fatal("vu1", nullptr, "allocating the VU window failed");
         uint8_t* state_base = g_window + 0xC000 - offsetof(Vu1State, mem);
-        if ((reinterpret_cast<uintptr_t>(state_base) & 15) != 0) {
-            rt_fatal("vu1", nullptr, "Vu1State overlay misaligned (offsetof mem=%zu)", offsetof(Vu1State, mem));
-        }
         g_vu1 = reinterpret_cast<Vu1State*>(state_base);
         /* vf[0] invariant (0,0,0,1); vi[0] == 0 by the memset. */
         g_vu1->vf[0].f32x[3] = 1.0f;
@@ -469,26 +459,16 @@ extern "C" void rt_xgkick(Vu1State* vu, uint32_t qw_addr) {
         return;
     }
 
-    /* The packet is always copied into this buffer before it is handed
-     * on, even when it does not wrap. Vu1State::mem sits at struct offset
-     * 604 (see recomp_context.h), so vu->mem + qw * 16 is 12 mod 16, and
-     * paraLLEl-GS's gif_transfer reads the buffer it is given through
-     * GIFTagBits and uint64_t pointers, which need 8-byte alignment.
-     * Submitting straight out of data memory would hand every backend a
-     * misaligned packet; the copy is what makes the pointer 16-byte
-     * aligned, on every backend, with or without the threaded wrapper and
-     * its ring. It also keeps the packet contiguous across the 16 KB
-     * wrap, which is why the wrapping case needs two memcpy calls (the
-     * head up to the end of data memory, then the tail from the start)
-     * where the common case needs one. */
-    alignas(16) static uint8_t packet_buf[kVuDataQw * 16];
+    /* The consumer is done with the packet before rt_gif_submit returns, and
+     * data memory is 16-byte aligned, so only a packet that wraps past the
+     * end of the 16 KB is copied to make it contiguous. */
     if (start_addr + total_qw <= kVuDataQw) {
-        std::memcpy(packet_buf, vu->mem + (size_t)start_addr * 16, (size_t)total_qw * 16);
-    } else {
-        const uint32_t head_qw = kVuDataQw - start_addr;
-        const uint32_t tail_qw = total_qw - head_qw;
-        std::memcpy(packet_buf, vu->mem + (size_t)start_addr * 16, (size_t)head_qw * 16);
-        std::memcpy(packet_buf + (size_t)head_qw * 16, vu->mem, (size_t)tail_qw * 16);
+        rt_gif_submit(0, vu->mem + (size_t)start_addr * 16, total_qw);
+        return;
     }
+    alignas(16) static uint8_t packet_buf[kVuDataQw * 16];
+    const uint32_t head_qw = kVuDataQw - start_addr;
+    std::memcpy(packet_buf, vu->mem + (size_t)start_addr * 16, (size_t)head_qw * 16);
+    std::memcpy(packet_buf + (size_t)head_qw * 16, vu->mem, (size_t)(total_qw - head_qw) * 16);
     rt_gif_submit(0, packet_buf, total_qw);
 }

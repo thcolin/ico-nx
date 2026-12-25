@@ -35,6 +35,10 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -236,13 +240,26 @@ RC_INLINE rc_u128 rc_qfsrv(rc_u128 rs, rc_u128 rt, uint32_t sa_bytes) {
 RC_INLINE uint32_t rc_f2bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
 RC_INLINE float rc_bits2f(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
 
-/* Clamp an IEEE result to PS2 FPU range: Inf/NaN -> +/-FMAX keeping sign. */
-RC_INLINE float rc_fclamp(float f) {
+#if defined(__aarch64__)
+/* rc_vf_cap of recomp_vu1.h on one value, without leaving the FP registers. */
+RC_INLINE float rc_fcap(float f) {
+    float32x2_t v;
+    __asm__("" : "=w"(v) : "0"(f));
+    v = vreinterpret_f32_s32(vmin_s32(vreinterpret_s32_f32(v), vdup_n_s32(0x7F7FFFFF)));
+    v = vreinterpret_f32_u32(vmin_u32(vreinterpret_u32_f32(v), vdup_n_u32(0xFF7FFFFFu)));
+    return vget_lane_f32(v, 0);
+}
+#else
+RC_INLINE float rc_fcap(float f) {
     uint32_t b = rc_f2bits(f);
     if ((b & 0x7F800000u) == 0x7F800000u)
         b = (b & 0x80000000u) | RC_PS2_FMAX_BITS;
     return rc_bits2f(b);
 }
+#endif
+
+/* Clamp an IEEE result to PS2 FPU range: Inf/NaN -> +/-FMAX keeping sign. */
+RC_INLINE float rc_fclamp(float f) { return rc_fcap(f); }
 
 /* Arithmetic input sanitizer: exponent-255 bit patterns (IEEE NaN/Inf) read
  * as +/-FMAX. The PS2 FPU has no NaN or Inf; such patterns only enter guest
@@ -250,12 +267,7 @@ RC_INLINE float rc_fclamp(float f) {
  * magnitudes on hardware. Sanitizing also keeps results deterministic: host
  * NaN sign/payload propagation depends on the operand order the compiler
  * happens to emit for commutative ops. */
-RC_INLINE float rc_fin(float f) {
-    uint32_t b = rc_f2bits(f);
-    if ((b & 0x7F800000u) == 0x7F800000u)
-        b = (b & 0x80000000u) | RC_PS2_FMAX_BITS;
-    return rc_bits2f(b);
-}
+RC_INLINE float rc_fin(float f) { return rc_fcap(f); }
 
 RC_INLINE float rc_fadd(float a, float b) { return rc_fclamp(rc_fin(a) + rc_fin(b)); }
 RC_INLINE float rc_fsub(float a, float b) { return rc_fclamp(rc_fin(a) - rc_fin(b)); }
@@ -294,8 +306,8 @@ RC_INLINE int rc_fc_le(float a, float b) { return a <= b; }
 
 /* FCR31 condition bit (bit 23), read by bc1f/bc1t. */
 RC_INLINE void rc_fcr31_cond(uint32_t* fcr31, int cond) {
-    if (cond) *fcr31 |= 0x00800000u;
-    else *fcr31 &= ~0x00800000u;
+    /* No branch: the bc1 that follows then tests cond itself. */
+    *fcr31 = (*fcr31 & ~0x00800000u) | (uint32_t)(cond != 0) << 23;
 }
 
 /* ---- VU0 macro mode (COP2) ---------------------------------------------
@@ -959,8 +971,7 @@ RC_INLINE uint32_t rc_vu1_clip_calc_scalar(const Vu1State* vu, int fs, int ft) {
  * sticky exception bits are not part of the guest state.
  *
  * Loads and stores use the unaligned forms. Vu1State is RC_ALIGN(16) so
- * vf and acc really are 16-byte aligned, but VU1 data memory (mem) begins
- * at an offset that is only 4-byte aligned, and movups on an aligned
+ * vf, acc and mem really are 16-byte aligned, and movups on an aligned
  * address costs nothing on any part with SSE2 worth targeting. */
 
 /* Reverse a 4-bit lane set. _mm_movemask_ps puts SSE lane i at bit i,

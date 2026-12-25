@@ -782,8 +782,16 @@ fn repo_include() -> PathBuf {
 fn build_so(cases: &[Case]) -> PathBuf {
     let mut src = String::new();
     src.push_str(
-        "#include <stdio.h>\n#include <stdlib.h>\n#include \"recomp_ops.h\"\n\
+        "#include <stdio.h>\n#include <stdlib.h>\n#include \"recomp_vu0.h\"\n\
          uint8_t* g_pages[0x10000];\n\
+         void so_flush_denormals(void) {\n\
+         #if defined(__aarch64__)\n\
+             unsigned long long v; __asm__(\"mrs %0, fpcr\" : \"=r\"(v));\n\
+             __asm__(\"msr fpcr, %0\" : : \"r\"(v | 1ull << 24));\n\
+         #else\n\
+             _mm_setcsr(_mm_getcsr() | 0x8040u);\n\
+         #endif\n\
+         }\n\
          void so_set_page(uint32_t i, uint8_t* p) { g_pages[i & 0xFFFFu] = p; }\n\
          static void die(const char* w, uint32_t a) {\n\
              fprintf(stderr, \"snippet: unexpected %s (0x%X)\\n\", w, a); abort(); }\n\
@@ -828,6 +836,7 @@ fn build_so(cases: &[Case]) -> PathBuf {
             "-Werror",
             "-Wl,--no-undefined",
         ])
+        .args(cfg!(target_arch = "x86_64").then_some("-msse4.1"))
         .arg("-I")
         .arg(repo_include())
         .arg(&c_path)
@@ -855,6 +864,11 @@ fn load_so(path: &Path, n: usize) -> Snippets {
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u8)>(sym(&format!("t_{i}")))
         })
         .collect();
+    // Both sides run in the floating-point mode main.cpp gives guest threads,
+    // which recomp_vu0.h relies on.
+    unsafe {
+        std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(sym("so_flush_denormals"))()
+    };
     Snippets { funcs, set_page }
 }
 
