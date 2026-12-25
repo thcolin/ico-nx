@@ -218,7 +218,7 @@ struct Bind {
     uint16_t pad;
 };
 const Bind kBinds[] = {
-    {HidNpadButton_B, RT_PAD_CROSS},   {HidNpadButton_A, RT_PAD_CIRCLE},
+    {HidNpadButton_A, RT_PAD_CROSS},   {HidNpadButton_B, RT_PAD_CIRCLE},
     {HidNpadButton_Y, RT_PAD_SQUARE},  {HidNpadButton_X, RT_PAD_TRIANGLE},
     {HidNpadButton_L, RT_PAD_L1},      {HidNpadButton_R, RT_PAD_R1},
     {HidNpadButton_ZL, RT_PAD_L2},     {HidNpadButton_ZR, RT_PAD_R2},
