@@ -520,6 +520,12 @@ void rt_audio_submit(const float* lr, uint32_t frames) {
     sdl_submit(chime_mix(lr, frames), frames);
 #elif defined(__SWITCH__)
     if (!rt_settings().audio.mute) rt_nx_audio_put(lr, frames);
+    static uint64_t gaps = 0;
+    static uint32_t submits = 0;
+    if (++submits % 512 == 0 && rt_nx_audio_underruns() != gaps) {
+        gaps = rt_nx_audio_underruns();
+        rt_log_info("audio", "audout has run dry %" PRIu64 " times", gaps);
+    }
 #endif
 }
 

@@ -39,10 +39,37 @@ static void load_env() {
     std::fclose(f);
 }
 
+/* tour.txt: stage numbers, one a line. Takes the first one out of the file for
+ * this run, which logs to tour/<stage>.log, and asks hbloader to start the
+ * program again while some are left. */
+static void take_tour_stage() {
+    char path[64], stage[16] = "", rest[1024], log[64];
+    std::snprintf(path, sizeof path, "%s/tour.txt", RT_NX_DIR);
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return;
+    const bool got = std::fgets(stage, sizeof stage, f) != nullptr;
+    const size_t left = std::fread(rest, 1, sizeof rest, f);
+    std::fclose(f);
+    std::remove(path);
+    if (!got) return;
+    stage[std::strcspn(stage, "\r\n")] = 0;
+    std::snprintf(log, sizeof log, "%s/tour", RT_NX_DIR);
+    mkdir(log, 0777);
+    std::snprintf(log, sizeof log, "%s/tour/%s.log", RT_NX_DIR, stage);
+    setenv("ICORECOMP_STAGE", stage, 1);
+    setenv("ICORECOMP_LOG", log, 1);
+    if (!left || !(f = std::fopen(path, "w"))) return;
+    std::fwrite(rest, 1, left, f);
+    std::fclose(f);
+    std::snprintf(path, sizeof path, "%s/ico.nro", RT_NX_DIR);
+    envSetNextLoad(path, path);
+}
+
 void userAppInit(void) {
     mkdir("sdmc:/switch", 0777);
     mkdir(RT_NX_DIR, 0777);
     load_env();
+    take_tour_stage();
     appletSetAutoSleepDisabled(false);
 }
 
