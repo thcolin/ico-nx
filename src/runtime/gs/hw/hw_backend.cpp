@@ -27,7 +27,6 @@
 #include "../../runtime.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -90,8 +89,7 @@ struct Target {
     bool count = false;      /* holds a modulo 256 sum, see FS_COUNT */
     bool cleared = false;
     uint64_t writes = 0;
-    uint64_t claimed_epoch = 0; /* its blocks were all its own at this epoch */
-    uint32_t claimed_y0 = 0, claimed_y1 = 0;
+    uint32_t claimed_y0 = 0, claimed_y1 = 0; /* rows whose blocks are all its own */
     /* A local copy of a depth buffer: no pixels of its own, only what a read
      * needs to go back to the depth texture. */
     Target* z_source = nullptr;
@@ -153,7 +151,7 @@ public:
         const auto t0 = now();
         m_traffic = true;
         m_stats.gif_bytes += qwords * 16ull;
-        gif_decode(m_gif[path], data, qwords, *this);
+        decode(m_gif[path], data, qwords);
         m_stats.cpu_ns += now() - t0;
     }
     void write_priv(uint32_t offset, uint64_t v) override { m_regs.write_priv(offset, v); }
@@ -237,6 +235,98 @@ private:
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    /* ---- GIF ------------------------------------------------------------- */
+
+    /* gif_decode, with a way round it for the tag nearly all of this game's
+     * geometry comes in: PACKED loops of ST, RGBAQ, XYZ2. */
+    void decode(GifDecodeState& st, const uint8_t* data, uint32_t qwords) {
+        uint32_t i = 0, from = 0;
+        if (st.in_tag) { gif_decode(st, data, qwords, *this); return; }
+        while (i < qwords) {
+            const uint64_t lo = detail::load64(data + i * 16ull), hi = detail::load64(data + i * 16ull + 8);
+            const uint32_t loops = (uint32_t)lo & 0x7FFF, flg = (uint32_t)(lo >> 58) & 3, regs = (uint32_t)(lo >> 60) ? (uint32_t)(lo >> 60) : 16;
+            const uint32_t len = 1 + (flg == 0 ? loops * regs : flg == 1 ? (loops * regs + 1) / 2 : loops);
+            if (len > qwords - i) break; /* goes on in the next submission */
+            if (flg == 0 && regs == 3 && (hi & 0xFFF) == 0x512 && loops > 5) {
+                if (i > from) gif_decode(st, data + from * 16ull, i - from, *this);
+                if (lo >> 46 & 1) reg(GS_REG_PRIM, lo >> 47 & 0x7FF);
+                const uint8_t* body = data + (i + 1) * 16ull;
+                const uint32_t done = run(body, loops);
+                /* The tail also leaves the vertex registers and the queue as
+                 * the plain decoder would. */
+                GifDecodeState rest = st;
+                rest.regs = hi; rest.nreg = 3; rest.flg = 0; rest.reg_index = 0; rest.image_qw = 0;
+                rest.values_left = (loops - done) * 3;
+                rest.in_tag = rest.values_left != 0;
+                if (rest.in_tag) gif_decode(rest, body + done * 48ull, (loops - done) * 3, *this);
+                st = rest;
+                from = i + len;
+            }
+            i += len;
+        }
+        if (qwords > from) gif_decode(st, data + from * 16ull, qwords - from, *this);
+    }
+
+    /* Triangles and strips straight from the packet to the ring. Returns the
+     * loops consumed, always leaving at least the last three to the caller. */
+    uint32_t run(const uint8_t* p, uint32_t loops) {
+        if (m_prim != 4 && m_prim != 3) return 0;
+        const bool strip = m_prim == 4;
+        const uint32_t n = strip ? loops - 3 : (loops - 1) / 3 * 3;
+        if (m_queued || !n) return 0;
+        if (m_vn + n + 4 > m_stream.vcap || m_in + n * 3 + 6 > m_stream.icap) return 0;
+        if (m_dirty) resolve(0);
+        const Batch& b = m_batch;
+        if (b.skip || !b.iip || b.fst) return 0;
+        const float ox = 0.5f - (float)b.ofx / 16, oy = 0.5f - (float)b.ofy / 16, st_s = b.st_s, st_t = b.st_t;
+        Vertex* v = m_stream.v + m_vn;
+        uint32_t* idx = m_stream.i + m_in;
+        uint32_t amin = m_amin, amax = m_amax, vn = m_vn;
+        for (uint32_t k = 0; k < n; ++k, p += 48, ++v, ++vn) {
+            float stq[3];
+            uint32_t c[4], pos[4];
+            std::memcpy(stq, p, 12);
+            std::memcpy(c, p + 16, 16);
+            std::memcpy(pos, p + 32, 16);
+            v->x = (float)(pos[0] & 0xFFFF) * (1.0f / 16) + ox;
+            v->y = (float)(pos[1] & 0xFFFF) * (1.0f / 16) + oy;
+            v->z = (float)pos[2] * kZScale;
+            const uint32_t a = c[3] & 255;
+            v->rgba = (c[0] & 255) | (c[1] & 255) << 8 | (c[2] & 255) << 16 | a << 24;
+            v->s = stq[0] * st_s; v->t = stq[1] * st_t; v->q = stq[2];
+            amin = a < amin ? a : amin;
+            amax = a > amax ? a : amax;
+            if (k >= 2 && !(pos[3] >> 15 & 1) && (strip || k % 3 == 2)) {
+                idx[0] = vn - 2; idx[1] = vn - 1; idx[2] = vn;
+                idx += 3;
+            }
+        }
+        m_amin = amin; m_amax = amax;
+        m_vn = vn;
+        const uint32_t made = (uint32_t)(idx - (m_stream.i + m_in));
+        m_in += made;
+        m_stats.vertices += n;
+        m_stats.indices += made;
+        if (strip) {
+            /* The last two vertices wait in the queue for the next one. */
+            const uint8_t* q = p - 96;
+            for (int k = 0; k < 2; ++k, q += 48) {
+                QueuedVertex& t = m_q3[k];
+                uint32_t c[4], pos[4];
+                std::memcpy(&t.s, q, 4); std::memcpy(&t.t, q + 4, 4); std::memcpy(&t.q, q + 8, 4);
+                std::memcpy(c, q + 16, 16);
+                std::memcpy(pos, q + 32, 16);
+                t.x = (int32_t)(pos[0] & 0xFFFF); t.y = (int32_t)(pos[1] & 0xFFFF);
+                t.z = pos[2];
+                t.rgba = (c[0] & 255) | (c[1] & 255) << 8 | (c[2] & 255) << 16 | c[3] << 24;
+                t.uv = m_uv;
+                t.batch = m_serial; t.index = vn - 2 + (uint32_t)k;
+            }
+            m_queued = 2;
+        }
+        return n;
+    }
+
     /* ---- local memory ownership ------------------------------------------ */
 
     const BlockList& block_list(uint32_t psm, uint32_t bw, uint32_t w, uint32_t h) {
@@ -257,32 +347,33 @@ private:
         const uint16_t old = m_owner[block];
         if (old == who) return;
         m_owner[block] = who;
-        if (old && !(old & kTargetBit) && --m_uploads[old].owned == 0 && old != m_receiving) m_free_uploads.push_back(old);
+        if (old & kTargetBit) m_targets[old & ~kTargetBit].claimed_y1 = 0;
+        else if (old && --m_uploads[old].owned == 0 && old != m_receiving) m_free_uploads.push_back(old);
         if (who && !(who & kTargetBit)) ++m_uploads[who].owned;
-        ++m_epoch;
     }
 
-    /* Swizzles an upload into local memory, only where it is still current. */
-    void materialise(uint16_t id) {
-        const Upload u = m_uploads[id];
-        std::vector<std::pair<uint32_t, std::array<uint32_t, 64>>> keep;
-        std::vector<uint32_t> mine;
-        for (uint16_t r : u.blocks->rel) {
-            const uint32_t b = (u.bp + r) & kBlockMask;
-            if (m_owner[b] == id) { mine.push_back(b); continue; }
-            keep.emplace_back(b, std::array<uint32_t, 64>{});
-            std::memcpy(keep.back().second.data(), m_mem.words() + b * 64, 256);
-        }
-        RegisterFile r;
-        r.write(GS_REG_BITBLTBUF, (uint64_t)u.bp << 32 | (uint64_t)u.bw << 48 | (uint64_t)u.psm << 56);
-        r.write(GS_REG_TRXREG, u.w | (uint64_t)u.h << 32);
-        TransferEngine e;
-        e.trxdir(GS_XDIR_HOST_TO_LOCAL, r, m_mem);
-        std::vector<uint8_t> padded = u.data;
-        padded.resize((padded.size() + 15) & ~size_t(15));
-        e.host_to_local_data(padded.data(), (uint32_t)(padded.size() / 16), m_mem);
-        for (auto& [b, words] : keep) std::memcpy(m_mem.words() + b * 64, words.data(), 256);
-        for (uint32_t b : mine) set_owner(b, 0);
+    /* Swizzles one block of an upload into local memory. The upload keeps the
+     * block: its linear form is still the same bytes. Textures do overlap in
+     * this game, a mip level's tail and the next upload's head, so doing this
+     * by block and not by upload is what keeps it cheap. */
+    void refresh(uint32_t block) {
+        const uint16_t o = m_owner[block];
+        if (!o || (o & kTargetBit) || m_fresh[block]) return;
+        m_fresh[block] = true;
+        const Upload& u = m_uploads[o];
+        const uint32_t fam = gs_psm_family(u.psm), kw = gs_block_width(fam), kh = gs_block_height(fam);
+        const std::vector<uint16_t>& rel = u.blocks->rel;
+        const uint32_t want = (block - u.bp) & kBlockMask, cols = u.w / kw, bits = gs_transfer_bits(u.psm);
+        uint32_t i = 0;
+        while (i < rel.size() && rel[i] != want) ++i;
+        const uint32_t x0 = i % cols * kw, y0 = i / cols * kh;
+        for (uint32_t y = y0; y < y0 + kh; ++y)
+            for (uint32_t x = x0; x < x0 + kw; ++x) {
+                const size_t bit = ((size_t)y * u.w + x) * bits;
+                uint32_t v = 0;
+                std::memcpy(&v, u.data.data() + bit / 8, (bits + 7) / 8);
+                m_mem.write_pixel(u.psm, u.bp, u.bw, x, y, bits == 4 ? v >> (bit & 4) & 15 : v);
+            }
     }
 
     /* Makes the CPU copy of these blocks current. False when a render target
@@ -290,19 +381,18 @@ private:
     bool settle(uint32_t bp, const BlockList& l) {
         bool ok = true;
         for (uint16_t r : l.rel) {
-            const uint16_t o = m_owner[(bp + r) & kBlockMask];
-            if (o & kTargetBit) ok = false;
-            else if (o) materialise(o);
+            const uint32_t b = (bp + r) & kBlockMask;
+            if (m_owner[b] & kTargetBit) ok = false;
+            refresh(b);
         }
         return ok;
     }
 
     void claim(Target& t, uint32_t y0, uint32_t y1) {
-        if (t.claimed_epoch == m_epoch && y0 >= t.claimed_y0 && y1 <= t.claimed_y1) return;
+        if (y0 >= t.claimed_y0 && y1 <= t.claimed_y1) return;
         const uint16_t id = (uint16_t)(kTargetBit | (&t - m_targets));
         const uint32_t first = (t.fbp + y0 / 32 * t.fbw) * 32, last = (t.fbp + (y1 + 31) / 32 * t.fbw) * 32;
         for (uint32_t b = first; b < last; ++b) set_owner(b & kBlockMask, id);
-        t.claimed_epoch = m_epoch;
         t.claimed_y0 = y0;
         t.claimed_y1 = y1;
     }
@@ -353,18 +443,22 @@ private:
             const uint16_t o = m_owner[k];
             if (o & kTargetBit) {
                 if (m_targets[o & ~kTargetBit].fbw >= 8 && s.rrw * s.rrh > 256) WARN_ONCE("host transfer %ux%u psm %02x into a live render target", s.rrw, s.rrh, b.dpsm);
-                set_owner(k, 0);
-            } else if (o) materialise(o);
+            }
+            refresh(k);
+            set_owner(k, 0);
         }
         m_engine.trxdir(GS_XDIR_HOST_TO_LOCAL, m_regs, m_mem);
-        ++m_epoch;
     }
 
     void finish_upload() {
         const uint16_t id = m_receiving;
         Upload& u = m_uploads[id];
         u.hash = hash_bytes(u.data.data(), u.data.size(), u.psm | u.w << 8 | (uint64_t)u.h << 32);
-        for (uint16_t r : u.blocks->rel) set_owner((u.bp + r) & kBlockMask, id);
+        for (uint16_t r : u.blocks->rel) {
+            const uint32_t b = (u.bp + r) & kBlockMask;
+            set_owner(b, id);
+            m_fresh[b] = false;
+        }
         m_receiving = 0;
         m_dirty = true;
     }
@@ -397,7 +491,6 @@ private:
         settle(b.dbp, d);
         for (uint16_t r : d.rel) set_owner((b.dbp + r) & kBlockMask, 0);
         m_engine.trxdir(GS_XDIR_LOCAL_TO_LOCAL, m_regs, m_mem);
-        ++m_epoch;
     }
 
     void load_clut(uint64_t tex0) {
@@ -405,10 +498,7 @@ private:
         const uint32_t hi = (uint32_t)(tex0 >> 32);
         if (!gs_tex_index_bits(gs_tex0_psm((uint32_t)tex0))) { m_clut.tex0_written(tex0, 0); return; }
         if (gs_tex0_csm(hi) || gs_tex0_cpsm(hi) != GS_PSMCT32) WARN_ONCE("palette format csm %u cpsm %02x", gs_tex0_csm(hi), gs_tex0_cpsm(hi));
-        for (uint32_t i = 0; i < 4; ++i) {
-            const uint16_t o = m_owner[(gs_tex0_cbp(hi) + i) & kBlockMask];
-            if (o && !(o & kTargetBit)) materialise(o);
-        }
+        for (uint32_t i = 0; i < 4; ++i) refresh((gs_tex0_cbp(hi) + i) & kBlockMask);
         m_clut.tex0_written(tex0, m_regs.read(GS_REG_TEXCLUT));
         m_dirty = true;
     }
@@ -1054,7 +1144,7 @@ private:
     TransferEngine m_engine;
 
     uint16_t m_owner[kBlocks] = {};
-    uint64_t m_epoch = 1;
+    bool m_fresh[kBlocks] = {}; /* an upload's block is in local memory too */
     std::unordered_map<uint64_t, BlockList> m_block_lists;
     std::deque<Upload> m_uploads; /* 0 unused */
     std::vector<uint16_t> m_free_uploads;
