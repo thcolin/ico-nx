@@ -978,7 +978,7 @@ void rt_vif1_dump_state() {
  * feeds each ch1 transfer from guest memory, or from a gathered copy, and
  * the FIFO path below passes the four words of a 128-bit store. So a
  * command whose whole payload is already in `words` is executed straight
- * out of that buffer and never copied. Only a command that straddles feed
+ * out of that buffer and never copied. Only a payload that straddles feed
  * calls goes through v.payload, and that copy is one bulk insert per feed
  * call rather than a push_back per word. */
 void rt_vif1_feed(const uint32_t* words, uint32_t count, uint32_t guest_addr) {
@@ -989,6 +989,14 @@ void rt_vif1_feed(const uint32_t* words, uint32_t count, uint32_t guest_addr) {
         if (v.pending) {
             const uint32_t want = v.need_words - (uint32_t)v.payload.size();
             const uint32_t avail = count - i;
+            if (v.payload.empty() && avail >= want) {
+                /* The usual chain: the command was in the DMA tag, and its
+                 * whole payload is what follows. */
+                v.pending = false;
+                exec_command(v, words + i, want);
+                i += want;
+                continue;
+            }
             const uint32_t take = want < avail ? want : avail;
             v.payload.insert(v.payload.end(), words + i, words + i + take);
             i += take;
