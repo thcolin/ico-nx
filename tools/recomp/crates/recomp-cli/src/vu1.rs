@@ -18,7 +18,7 @@ pub fn run(config_path: &Path, out_dir: Option<PathBuf>) -> Result<bool> {
     // on a committable path (same rule as the ee subcommand).
     check_out_dir(config_path, &out_dir)?;
 
-    let report = vu_emit::emit_all(&db, &image, &out_dir)?;
+    let report = vu_emit::emit_all(&db, &image, &out_dir, vu_emit::Emission::Fast)?;
     print!("{report}");
     println!("vu1: done in {:.2}s", start.elapsed().as_secs_f64());
     Ok(true)

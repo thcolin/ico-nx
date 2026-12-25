@@ -144,7 +144,7 @@ fn emit_compile_and_replay_all_programs() {
     let out = dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
 
-    let report = vu_emit::emit_all(&db, &image, &out).expect("emit_all");
+    let report = vu_emit::emit_all(&db, &image, &out, vu_emit::Emission::Fast).expect("emit_all");
 
     // Coverage assertion: every uploaded bundle emitted exactly once.
     for p in &report.programs {
@@ -178,6 +178,7 @@ fn emit_compile_and_replay_all_programs() {
         "-Wall",
         "-Werror",
     ])
+    .args(cfg!(target_arch = "x86_64").then_some("-msse4.1"))
     .arg("-I")
     .arg(root.join("include"));
     for p in &programs {
