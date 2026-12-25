@@ -1,0 +1,17 @@
+[package]
+name = "recomp-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "icorecomp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+r5900-decode = { path = "../r5900-decode" }
+ingest = { path = "../ingest" }
+ee-emit = { path = "../ee-emit" }
+vu-emit = { path = "../vu-emit" }

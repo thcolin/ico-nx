@@ -1,0 +1,13 @@
+[package]
+name = "ee-interp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+r5900-decode = { path = "../r5900-decode" }
+ee-emit = { path = "../ee-emit" }
+
+[build-dependencies]
+cc.workspace = true
