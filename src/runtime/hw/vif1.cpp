@@ -975,7 +975,7 @@ void rt_vif1_dump_state() {
 }
 
 /* The callers pass a contiguous buffer that outlives the call: dmac.cpp
- * gathers each ch1 transfer into one scratch vector before feeding it, and
+ * feeds each ch1 transfer from guest memory, or from a gathered copy, and
  * the FIFO path below passes the four words of a 128-bit store. So a
  * command whose whole payload is already in `words` is executed straight
  * out of that buffer and never copied. Only a command that straddles feed

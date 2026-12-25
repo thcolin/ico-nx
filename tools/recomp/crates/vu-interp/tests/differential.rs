@@ -70,8 +70,11 @@ static uint32_t g_kicks[D_MAX_KICKS];
 static uint32_t g_kick_count;
 static uint32_t g_unimplemented;
 
+static uint32_t g_kick_mem;
+
 void rt_xgkick(Vu1State* vu, uint32_t qw_addr) {
-    (void)vu;
+    /* What a packet holds is only settled at the kick. */
+    g_kick_mem = (g_kick_mem ^ rc_vu1_hash(vu->mem, sizeof vu->mem)) * 16777619u;
     if (g_kick_count < D_MAX_KICKS) g_kicks[g_kick_count] = qw_addr;
     ++g_kick_count;
 }
@@ -109,12 +112,14 @@ uint32_t d_trace_at(uint32_t i) { return i < D_MAX_TRACE ? g_trace[i] : 0xFFFFFF
 
 void d_reset(void) {
     g_kick_count = 0;
+    g_kick_mem = 0;
     g_trace_count = 0;
     g_unimplemented = 0;
     memset(g_kicks, 0, sizeof g_kicks);
 }
 uint32_t d_kick_count(void) { return g_kick_count; }
 uint32_t d_kick_at(uint32_t i) { return i < D_MAX_KICKS ? g_kicks[i] : 0u; }
+uint32_t d_kick_mem(void) { return g_kick_mem; }
 uint32_t d_unimplemented(void) { return g_unimplemented; }
 
 static int g_inited = 0;
@@ -130,6 +135,24 @@ int d_run(uint32_t hash, void* state) {
         }
     }
     return 1;
+}
+
+/* d_run in the floating-point mode main.cpp gives guest threads, which
+ * recomp_vu1.h relies on. */
+int d_run_flushed(uint32_t hash, void* state) {
+#if defined(__aarch64__)
+    unsigned long long prev;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(prev));
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(prev | (1ull << 24)));
+    int rc = d_run(hash, state);
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(prev));
+#else
+    unsigned int prev = _mm_getcsr();
+    _mm_setcsr(prev | 0x8000u | 0x0040u);
+    int rc = d_run(hash, state);
+    _mm_setcsr(prev);
+#endif
+    return rc;
 }
 "#;
 
@@ -224,6 +247,7 @@ fn build_so(out_dir: &Path) -> PathBuf {
         "-Werror",
         "-DRC_VU_TRACE_ENABLE",
     ])
+    .args(cfg!(target_arch = "x86_64").then_some("-msse4.1"))
     .arg("-I")
     .arg(repo_root().join("include"))
     .args(&sources)
@@ -336,7 +360,7 @@ fn interpreter_and_generated_code_agree_on_all_programs() {
     // tools/check_no_rom.sh can stay a mechanical gate.
     let out_dir = std::env::temp_dir().join(format!("vu1-diff-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out_dir);
-    vu_emit::emit_all(&db, &image, &out_dir).unwrap();
+    vu_emit::emit_all(&db, &image, &out_dir, vu_emit::Emission::Reference).unwrap();
     let so_path = build_so(&out_dir);
 
     let handle = dso::open(so_path.to_str().unwrap());
@@ -776,5 +800,181 @@ fn interpreter_and_generated_code_agree_on_all_programs() {
         worst >= 20,
         "differential covers only {worst}% of the least-covered program; \
          the seeds are not exercising enough of the code to be a gate"
+    );
+}
+
+/// One emission of the five programs, run in the guest's floating-point mode.
+struct Program {
+    reset: DVoid,
+    run: DRun,
+    kicks: DU32,
+    kick_at: DAt,
+    kick_mem: DU32,
+    unimplemented: DU32,
+}
+
+impl Program {
+    fn build(db: &ProgramDb, image: &ingest::ElfImage, emission: vu_emit::Emission) -> Program {
+        let dir = std::env::temp_dir()
+            .join(format!("vu1-fast-{emission:?}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        vu_emit::emit_all(db, image, &dir, emission).unwrap();
+        let h = dso::open(build_so(&dir).to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe {
+            Program {
+                reset: std::mem::transmute::<*mut c_void, DVoid>(dso::sym(h, "d_reset")),
+                run: std::mem::transmute::<*mut c_void, DRun>(dso::sym(h, "d_run_flushed")),
+                kicks: std::mem::transmute::<*mut c_void, DU32>(dso::sym(h, "d_kick_count")),
+                kick_at: std::mem::transmute::<*mut c_void, DAt>(dso::sym(h, "d_kick_at")),
+                kick_mem: std::mem::transmute::<*mut c_void, DU32>(dso::sym(h, "d_kick_mem")),
+                unimplemented: std::mem::transmute::<*mut c_void, DU32>(
+                    dso::sym(h, "d_unimplemented"),
+                ),
+            }
+        }
+    }
+
+    fn run(&self, hash: u32, st: &mut VuState) -> (Vec<u32>, u32, u32) {
+        unsafe {
+            (self.reset)();
+            assert_eq!((self.run)(hash, st.as_mut_ptr()), 0, "no program {hash:#010x}");
+            let n = (self.kicks)().min(4096);
+            ((0..n).map(|i| (self.kick_at)(i)).collect(), (self.kick_mem)(), (self.unimplemented)())
+        }
+    }
+}
+
+/// Register patterns the emission has to get right without the reference's
+/// per-operation corrections: NaN, infinity, FMAX, denormals, signed zeros.
+fn plant_specials(st: &mut VuState, salt: u32) {
+    const SPECIAL: [u32; 10] = [
+        0x7F80_0000, 0xFF80_0000, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF,
+        0x0000_0001, 0x807F_FFFF, 0x8000_0000, 0x0000_0000,
+    ];
+    let mut x = 0xA5A5_1234u32 ^ salt.wrapping_mul(0x9E37_79B1);
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    for r in 1..32 {
+        for lane in 0..4 {
+            if next() % 8 == 0 {
+                st.set_vf_lane(r, lane, SPECIAL[next() as usize % SPECIAL.len()]);
+            }
+        }
+    }
+    // The y, z and w words only: x carries the counts and addresses.
+    for q in 0..1024usize {
+        for lane in 1..4usize {
+            if next() % 16 == 0 {
+                let v = SPECIAL[next() as usize % SPECIAL.len()];
+                let off = q * 16 + lane * 4;
+                st.mem_mut()[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_and_reference_emissions_agree_on_all_programs() {
+    if !boot_elf_present() {
+        eprintln!("the boot ELF named by [inputs] is not present, skipping");
+        return;
+    }
+    let db = ProgramDb::load(&config_path()).unwrap();
+    let image = ingest::load_elf_image(&config_path()).unwrap();
+    let programs = vu_emit::extract_programs(&db, &image).unwrap();
+    let reference = Program::build(&db, &image, vu_emit::Emission::Reference);
+    let fast = Program::build(&db, &image, vu_emit::Emission::Fast);
+    let salts: u32 =
+        std::env::var("VU_SALTS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+
+    let mut failures: Vec<String> = Vec::new();
+    let (mut compared, mut kicked) = (0usize, 0usize);
+    let mut compare = |label: String, hash: u32, base: &VuState| {
+        let (mut a, mut b) = (base.clone(), base.clone());
+        let ea = reference.run(hash, &mut a);
+        let eb = fast.run(hash, &mut b);
+        compared += 1;
+        kicked += ea.0.len();
+        let differs = |i: usize| {
+            let word = |s: &VuState| {
+                let v = u32::from_le_bytes(s.bytes()[i..i + 4].try_into().unwrap());
+                // Sticky ZSUO: the one thing the fast emission does not keep.
+                if a.field_name(i).starts_with("status") { v & !0x3C0 } else { v }
+            };
+            (word(&a) != word(&b))
+                .then(|| format!("{} {:08x} / {:08x}", a.field_name(i), word(&a), word(&b)))
+        };
+        let words: Vec<String> =
+            (0..a.bytes().len()).step_by(4).filter_map(differs).take(8).collect();
+        if !words.is_empty() || ea != eb {
+            failures.push(format!(
+                "{label}: kicks {} / {}, memory at kicks {}: {}",
+                ea.0.len(),
+                eb.0.len(),
+                if ea.1 == eb.1 { "equal" } else { "differs" },
+                words.join(", ")
+            ));
+        }
+    };
+
+    for prog in &programs {
+        let bundles = vu_decode::decode_program(&prog.image).unwrap();
+        for entry in vu_emit::analyze(prog).unwrap().entries {
+            for (si, &(xtop, itop)) in [(0u32, 0u32), (16, 4), (512, 12)].iter().enumerate() {
+                for salt in 0..salts {
+                    let mut base = VuState::new();
+                    seed(&mut base, salt.wrapping_mul(31).wrapping_add(si as u32));
+                    if salt % 2 == 1 {
+                        plant_specials(&mut base, salt);
+                    }
+                    plant_counts(&mut base, 4 + salt % 8);
+                    base.set_xtop(xtop);
+                    base.set_itop(itop);
+                    base.set_pc(entry);
+                    // The interpreter has a budget, compiled code does not.
+                    let outcome = run(&bundles, &mut base.clone(), 2_000_000).unwrap();
+                    if !matches!(outcome.stop, vu_interp::Stop::EndBit { .. }) {
+                        continue;
+                    }
+                    let label =
+                        format!("{} entry={entry:#x} xtop={xtop} salt={salt}", prog.name);
+                    compare(label, prog.hash(), &base);
+                }
+            }
+        }
+    }
+    if let Ok(cap) = std::env::var("ICORECOMP_VU1_CAPTURE") {
+        let caps = load_captures(Path::new(&cap), VuState::new().size());
+        for (n, (hash, blob)) in caps.iter().enumerate() {
+            let bundles = &programs.iter().find(|p| p.hash() == *hash).unwrap().image;
+            let bundles = vu_decode::decode_program(bundles).unwrap();
+            // As captured, then with special patterns over it.
+            for salt in 0..4 {
+                let mut base = VuState::new();
+                base.load(blob);
+                if salt != 0 {
+                    plant_specials(&mut base, salt + 4 * n as u32);
+                    let outcome = run(&bundles, &mut base.clone(), 2_000_000).unwrap();
+                    if !matches!(outcome.stop, vu_interp::Stop::EndBit { .. }) {
+                        continue;
+                    }
+                }
+                let label = format!("capture {n}.{salt} hash={hash:#010x} pc={:#x}", base.pc());
+                compare(label, *hash, &base);
+            }
+        }
+    }
+    println!("fast emission: {compared} comparisons, {kicked} XGKICKs");
+    assert!(compared > 0 && kicked > 0, "no comparisons ran");
+    assert!(
+        failures.is_empty(),
+        "{} of {compared} comparisons failed; first:\n  {}",
+        failures.len(),
+        failures[..failures.len().min(10)].join("\n  ")
     );
 }

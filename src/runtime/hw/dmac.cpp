@@ -210,14 +210,46 @@ uint8_t* dma_ptr(uint32_t addr, bool spr) {
     return p + (addr & 0xFFFF);
 }
 
+/* The transfer in place, when it is one run of host memory: inside the
+ * scratchpad, or in RAM pages that follow each other. Null otherwise, device
+ * windows included, since VIF1 may write the VU1 one while it reads. */
+const uint8_t* dma_span(uint32_t addr, uint32_t qwc, bool spr) {
+    const uint32_t bytes = qwc * 16;
+    if (spr || (addr & 0x80000000u)) {
+        return (addr & 0x3FFF) + bytes <= 0x4000 ? dma_ptr(addr, spr) : nullptr;
+    }
+    if (bytes == 0 || addr >= 0x02000000u || addr + bytes > 0x02000000u) return nullptr;
+    const uint8_t* first = g_pages[addr >> 16];
+    if (!first) return nullptr;
+    for (uint32_t p = (addr >> 16) + 1; p <= (addr + bytes - 1) >> 16; ++p) {
+        if (g_pages[p] != first + (size_t)(p - (addr >> 16)) * 0x10000) return nullptr;
+    }
+    return first + (addr & 0xFFFF);
+}
+
 /* Copy qwc qwords from guest memory into a contiguous scratch buffer
  * (crossing 64 KB page boundaries safely). */
 void gather(std::vector<uint8_t>& out, uint32_t addr, uint32_t qwc, bool spr) {
+    if (const uint8_t* src = dma_span(addr, qwc, spr)) {
+        out.insert(out.end(), src, src + (size_t)qwc * 16);
+        return;
+    }
     size_t base = out.size();
     out.resize(base + (size_t)qwc * 16);
     for (uint32_t q = 0; q < qwc; ++q) {
         std::memcpy(out.data() + base + (size_t)q * 16, dma_ptr(addr + q * 16, spr), 16);
     }
+}
+
+void feed_vif1(uint32_t addr, uint32_t qwc, bool spr, uint32_t guest_addr) {
+    const uint8_t* src = dma_span(addr, qwc, spr);
+    if (!src) {
+        static std::vector<uint8_t> buf;
+        buf.clear();
+        gather(buf, addr, qwc, spr);
+        src = buf.data();
+    }
+    rt_vif1_feed(reinterpret_cast<const uint32_t*>(src), qwc * 4, guest_addr);
 }
 
 /* ---- peripheral sinks ---------------------------------------------------- */
@@ -239,13 +271,10 @@ void sink_payload(int ch, Channel& c, uint32_t addr, uint32_t qwc, bool spr, std
         return;
     }
     if (ch == 1) {
-        static std::vector<uint8_t> buf;
-        buf.clear();
-        gather(buf, addr, qwc, spr);
         /* Hand VIF1 the address dma_ptr resolved, scratchpad bit included,
          * so a fatal in the command stream can point back at these bytes. */
         uint32_t gaddr = spr ? (addr | 0x80000000u) : addr;
-        rt_vif1_feed(reinterpret_cast<const uint32_t*>(buf.data()), qwc * 4, gaddr);
+        feed_vif1(addr, qwc, spr, gaddr);
     } else if (ch == 2) {
         gather(gif_accum, addr, qwc, spr);
     }
@@ -473,10 +502,7 @@ void kick(int ch, Channel& c) {
             }
             if (mode == 1) run_source_chain(ch, c);
             else if (mode == 0) {
-                static std::vector<uint8_t> buf;
-                buf.clear();
-                gather(buf, c.madr, c.qwc & 0xFFFF, (c.madr & 0x80000000u) != 0);
-                rt_vif1_feed(reinterpret_cast<const uint32_t*>(buf.data()), (c.qwc & 0xFFFF) * 4, c.madr);
+                feed_vif1(c.madr, c.qwc & 0xFFFF, (c.madr & 0x80000000u) != 0, c.madr);
                 c.madr += (c.qwc & 0xFFFF) * 16;
                 if (rt_trace() || is_pow2(c.kicks)) {
                     rt_log_debug("dmac", "ch1 (VIF1) normal done: %u qw [kick #%" PRIu64 "]", c.qwc & 0xFFFF, c.kicks);

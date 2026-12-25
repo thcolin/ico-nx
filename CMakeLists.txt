@@ -762,6 +762,9 @@ if(EXISTS "${GENERATED_VU1_DIR}")
         target_include_directories(generated_vu1 PRIVATE ${CMAKE_SOURCE_DIR}/include)
         if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(generated_vu1 PRIVATE -fno-strict-aliasing -ffp-contract=off)
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+                target_compile_options(generated_vu1 PRIVATE -msse4.1)
+            endif()
         elseif(MSVC)
             # /fp:precise still permits FMA contraction on recent MSVC;
             # /fp:contract- (VS2022+) forbids it, matching -ffp-contract=off.

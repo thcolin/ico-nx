@@ -20,7 +20,8 @@
  *     address 0 (MPG to address 0 begins a new upload; higher-address MPG
  *     segments extend it). DMA tags and VIF codes never land in micro mem.
  *   - The hash is computed over the full uploaded extent from address 0 at
- *     the first MSCAL after the upload changes, and resolves to at most
+ *     the first MSCAL after the upload changes (or remembered, when the
+ *     bytes match an upload already resolved), and resolves to at most
  *     ONE bound program. Every MSCAL/MSCALF/MSCNT (including ICO's
  *     nonzero stub offsets 0x10..0xC0) routes through that one bound entry
  *     with vu->pc set to the byte offset (MSCAL operand * 8); the entry's
@@ -87,6 +88,8 @@ struct Prog {
     uint32_t hash = 0;
     uint32_t size = 0;
     void (*entry)(Vu1State*) = nullptr;
+    /* The upload that resolved to this program, once one has. */
+    std::vector<uint8_t> image;
     uint64_t calls = 0;
     uint64_t binds = 0;
     /* Profiler window: calls and exclusive microprogram time since the last
@@ -235,10 +238,22 @@ void rt_vu1_mscal(uint32_t pc_bytes, uint32_t xtop, uint32_t itop, const char* h
 
     if (g_upload_dirty) {
         g_bound = nullptr;
-        g_bound_hash = rc_vu1_hash(g_micro, g_upload_len);
+        /* The game cycles the same five programs every field: comparing
+         * with an upload already resolved costs far less than the
+         * byte-serial hash. */
+        const Prog* seen = nullptr;
+        for (const Prog& p : g_progs) {
+            if (!p.image.empty() && p.image.size() == g_upload_len
+                && std::memcmp(p.image.data(), g_micro, g_upload_len) == 0) {
+                seen = &p;
+                break;
+            }
+        }
+        g_bound_hash = seen ? seen->hash : rc_vu1_hash(g_micro, g_upload_len);
         for (Prog& p : g_progs) {
             if (p.hash == g_bound_hash) {
                 g_bound = &p;
+                if (!seen) p.image.assign(g_micro, g_micro + g_upload_len);
                 if (p.size != g_upload_len) {
                     rt_log_warn("vu1", "upload of %u bytes matched hash 0x%08x but registry says %u bytes",
                         g_upload_len, p.hash, p.size);

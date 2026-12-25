@@ -102,27 +102,27 @@ pub struct Analysis {
 }
 
 #[derive(Default, Clone)]
-struct UpperInfo {
-    writes_vf: Option<(u8, u8)>, // (reg, mask)
-    writes_acc: bool,
-    writes_clip: bool,
-    sets_macstatus: bool,
-    reads_vf: Vec<u8>,
-    reads_q: bool,
+pub(crate) struct UpperInfo {
+    pub writes_vf: Option<(u8, u8)>, // (reg, mask)
+    pub writes_acc: bool,
+    pub writes_clip: bool,
+    pub sets_macstatus: bool,
+    pub reads_vf: Vec<u8>,
+    pub reads_q: bool,
 }
 
 #[derive(Default, Clone)]
-struct LowerInfo {
-    reads_vf: Vec<u8>,
-    writes_vf: Option<u8>,
-    reads_vi: Vec<u8>,
-    writes_vi: Option<u8>,
-    is_iload: bool,
-    div: Option<DivKind>,
-    reads_flags: Option<FlagKind>,
+pub(crate) struct LowerInfo {
+    pub reads_vf: Vec<u8>,
+    pub writes_vf: Option<u8>,
+    pub reads_vi: Vec<u8>,
+    pub writes_vi: Option<u8>,
+    pub is_iload: bool,
+    pub div: Option<DivKind>,
+    pub reads_flags: Option<FlagKind>,
     /// (condition/address source vis, static target if direct).
-    branch: Option<(Vec<u8>, Option<u32>)>,
-    is_bal: bool,
+    pub branch: Option<(Vec<u8>, Option<u32>)>,
+    pub is_bal: bool,
 }
 
 fn rhs_parts(rhs: Rhs) -> (Option<u8>, bool) {
@@ -133,7 +133,7 @@ fn rhs_parts(rhs: Rhs) -> (Option<u8>, bool) {
     }
 }
 
-fn upper_info(b: &Bundle) -> UpperInfo {
+pub(crate) fn upper_info(b: &Bundle) -> UpperInfo {
     let mut u = UpperInfo::default();
     match b.upper {
         UpperOp::Nop | UpperOp::Invalid { .. } => {}
@@ -186,7 +186,7 @@ fn upper_info(b: &Bundle) -> UpperInfo {
     u
 }
 
-fn lower_info(b: &Bundle) -> LowerInfo {
+pub(crate) fn lower_info(b: &Bundle) -> LowerInfo {
     let mut l = LowerInfo::default();
     let op = match b.lower {
         LowerSlot::Loi(_) => return l,

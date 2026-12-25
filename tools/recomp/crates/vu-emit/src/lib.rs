@@ -13,6 +13,7 @@
 
 mod analyze;
 mod emit;
+mod fast;
 mod layout;
 
 use std::fmt;
@@ -103,10 +104,25 @@ impl fmt::Display for Report {
     }
 }
 
+/// Which C to write for the same bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emission {
+    /// Registers in locals, dead flags skipped (fast.rs, recomp_vu1.h).
+    Fast,
+    /// One helper call per operation on the state in memory (emit.rs,
+    /// recomp_ops.h), which the tests compare with the interpreter.
+    Reference,
+}
+
 /// Translate all five microprograms into `out_dir` (one `vu1_<name>.c`
 /// per program plus `vu1_table.c`) and return the report. The caller is
 /// responsible for the generated-path gate.
-pub fn emit_all(db: &ProgramDb, image: &ElfImage, out_dir: &Path) -> Result<Report> {
+pub fn emit_all(
+    db: &ProgramDb,
+    image: &ElfImage,
+    out_dir: &Path,
+    emission: Emission,
+) -> Result<Report> {
     let programs = extract_programs(db, image)?;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("creating {}", out_dir.display()))?;
@@ -114,7 +130,11 @@ pub fn emit_all(db: &ProgramDb, image: &ElfImage, out_dir: &Path) -> Result<Repo
     let mut report = Report { programs: Vec::new() };
     for prog in &programs {
         let analysis = analyze(prog)?;
-        let (code, stats) = emit::emit_program(prog, &analysis)?;
+        let fast = match emission {
+            Emission::Fast => Some(fast::Fast::new(&prog.name, &analysis)?),
+            Emission::Reference => None,
+        };
+        let (code, stats) = emit::emit_program(prog, &analysis, fast.as_ref())?;
         let path = out_dir.join(format!("vu1_{}.c", prog.name));
         std::fs::write(&path, code).with_context(|| format!("writing {}", path.display()))?;
         report.programs.push(ProgramReport {
