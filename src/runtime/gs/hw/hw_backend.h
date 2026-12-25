@@ -15,6 +15,9 @@ struct Config {
     /* Targets at the GS's own size and the display circuit copied 1:1, to
      * compare with a reference renderer. */
     bool native = false;
+    /* The lowest share of the output size the GPU load may bring the drawing
+     * to, and the one it starts from. */
+    float min_scale = 0.6f, scale = 1.0f;
 };
 
 struct Stats {

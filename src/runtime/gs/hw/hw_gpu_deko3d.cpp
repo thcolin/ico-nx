@@ -208,6 +208,13 @@ public:
         m_copied = true;
     }
 
+    void resize(uint32_t from, uint32_t to, uint32_t fw, uint32_t fh, uint32_t tw, uint32_t th) override {
+        cmd().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        cmd().blitImage(dk::ImageView{m_images[from]->image}, {0, 0, 0, fw, fh, 1},
+                        dk::ImageView{m_images[to]->image}, {0, 0, 0, tw, th, 1}, DkBlitFlag_FilterLinear);
+        m_copied = true;
+    }
+
     Stream next_stream() override {
         if (!m_open) open_slot();
         const Arena::Piece p = slot().data.take(m_dev, kStreamBytes, 256, kStreamBytes);
@@ -332,7 +339,8 @@ private:
             s.pending = false;
             uint64_t t[4];
             std::memcpy(t, static_cpu(m_time_off + m_slot * 32), sizeof t); /* value, timestamp; twice */
-            m_gpu_ns = dkTimestampToNs(t[3] - t[1]);
+            const uint64_t ns = dkTimestampToNs(t[3] - t[1]);
+            if (t[3] > t[1] && ns < 1000000000) m_gpu_ns = ns;
         }
         for (uint32_t id : s.dead) {
             m_pool.release(m_images[id]->mem);

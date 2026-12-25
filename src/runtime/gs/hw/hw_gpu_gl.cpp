@@ -110,6 +110,12 @@ public:
         glCopyImageSubData(m_tex[from].id, GL_TEXTURE_2D, 0, 0, 0, 0, m_tex[to].id, GL_TEXTURE_2D, 0, 0, 0, 0, (GLsizei)w, (GLsizei)h, 1);
     }
 
+    void resize(uint32_t from, uint32_t to, uint32_t fw, uint32_t fh, uint32_t tw, uint32_t th) override {
+        glDisable(GL_SCISSOR_TEST);
+        glBlitNamedFramebuffer(m_tex[from].fbo, m_tex[to].fbo, 0, 0, (GLint)fw, (GLint)fh, 0, 0, (GLint)tw, (GLint)th, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glEnable(GL_SCISSOR_TEST);
+    }
+
     Stream next_stream() override { return {m_v.data(), m_i.data(), kVertices, kIndices}; }
 
     void clear_color(uint32_t id, uint32_t rgba) override {

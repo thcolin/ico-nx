@@ -36,6 +36,7 @@ class NullGpu final : public Gpu {
     void upload(uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*) override {}
     Stream next_stream() override { return {v.data(), i.data(), (uint32_t)v.size(), (uint32_t)i.size()}; }
     void copy(uint32_t, uint32_t, uint32_t, uint32_t) override {}
+    void resize(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void clear_color(uint32_t, uint32_t) override {}
     void clear_depth(uint32_t, float) override {}
     void draw(const Draw&, uint32_t, uint32_t) override {}
@@ -115,6 +116,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--stats")) r.stats = true;
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!std::strcmp(argv[i], "--aspect") && i + 1 < argc) aspect = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) cfg.scale = (float)std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--size") && i + 1 < argc) std::sscanf(argv[++i], "%ux%u", &cfg.out_w, &cfg.out_h);
         else dump = argv[i];
     }

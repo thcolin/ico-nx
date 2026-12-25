@@ -137,6 +137,7 @@ struct Batch {
 class HwBackend final : public Backend {
 public:
     HwBackend(std::unique_ptr<Gpu> gpu, const Config& c) : m_gpu(std::move(gpu)), m_cfg(c) {
+        m_dynamic = c.scale;
         m_clut.set_memory(&m_mem);
         m_uploads.resize(1);
         m_stream = m_gpu->next_stream();
@@ -238,6 +239,7 @@ private:
     void report(bool shown, uint64_t t) {
         if (shown) {
             const uint64_t g = m_gpu->gpu_ns();
+            adapt(g);
             ++m_rep.pictures;
             m_rep.gpu += g;
             m_rep.gpu_worst = std::max(m_rep.gpu_worst, g);
@@ -245,9 +247,9 @@ private:
         if (++m_rep.fields < 180) return;
         const double n = m_rep.pictures ? m_rep.pictures : 1, s = (t - m_rep.since) / 1e9;
         if (m_rep.since) {
-            rt_log_info("gshw", "%.1f fields/s, %.1f pictures/s; GPU %.2f ms a picture, worst %.2f; CPU %.2f ms a field",
+            rt_log_info("gshw", "%.1f fields/s, %.1f pictures/s; GPU %.2f ms a picture, worst %.2f; CPU %.2f ms a field; scale %.1f",
                 m_rep.fields / s, m_rep.pictures / s, m_rep.gpu / 1e6 / n, m_rep.gpu_worst / 1e6,
-                (m_stats.cpu_ns - m_rep.cpu) / 1e6 / m_rep.fields);
+                (m_stats.cpu_ns - m_rep.cpu) / 1e6 / m_rep.fields, m_dynamic);
         }
         m_rep = {};
         m_rep.since = t;
@@ -592,15 +594,41 @@ private:
             sy = (float)m_cfg.out_h / (lines * 2);
             dy = (float)m_cfg.out_h / lines;
         }
+        sx *= m_dynamic; sy *= m_dynamic; dy *= m_dynamic;
         if (sx == m_sx && sy == m_sy && dy == m_dy && fb.fbp == m_display_fbp) return;
         m_sx = sx; m_sy = sy; m_dy = dy; m_display_fbp = fb.fbp;
         for (Target& t : m_targets) {
             if (!t.tex) continue;
             const uint32_t tw = t.tw, th = t.th;
             set_size(t);
-            if (t.tw != tw || t.th != th) { m_gpu->destroy(t.tex); t.tex = 0; }
+            if (t.tw == tw && t.th == th) continue;
+            const uint32_t old = t.tex;
+            t.tex = 0;
+            if (!t.depth) {
+                t.tex = m_gpu->create(t.tw, t.th, 1, Format::Rgba8, true);
+                m_gpu->resize(old, t.tex, tw, th, t.tw, t.th);
+            }
+            m_gpu->destroy(old);
         }
     }
+
+    /* Drops the drawing resolution while the GPU cannot keep a picture every
+     * other field, and raises it again once the larger one would fit. A step
+     * costs a resize of every target, so going up waits longer than down. */
+    void adapt(uint64_t gpu_ns) {
+        if (m_cfg.native || !gpu_ns) return;
+        constexpr double kOver = 31.5e6, kFits = 28e6;
+        const double g = (double)gpu_ns, up = std::min(1.0f, m_dynamic + kScaleStep);
+        m_over = g > kOver ? m_over + 1 : 0;
+        m_under = m_dynamic < 1 && g * (up * up) / (m_dynamic * m_dynamic) < kFits ? m_under + 1 : 0;
+        if (m_over >= 4 && m_dynamic > m_cfg.min_scale) m_dynamic = std::max(m_cfg.min_scale, m_dynamic - kScaleStep);
+        else if (m_under >= 90) m_dynamic = (float)up;
+        else return;
+        m_over = m_under = 0;
+    }
+    static constexpr float kScaleStep = 0.1f;
+    float m_dynamic = 1;
+    uint32_t m_over = 0, m_under = 0;
 
     /* Only the full-width buffers are worth drawing at the output's size: the
      * small ones are blurs whose reach is counted in their own texels. */

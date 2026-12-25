@@ -85,6 +85,8 @@ public:
 
     /* The mapped memory draws index into; a new one starts empty. */
     virtual Stream next_stream() = 0;
+    /* The whole picture of one colour target into another, filtered. */
+    virtual void resize(uint32_t from, uint32_t to, uint32_t fw, uint32_t fh, uint32_t tw, uint32_t th) = 0;
     virtual void clear_color(uint32_t id, uint32_t rgba) = 0;
     virtual void clear_depth(uint32_t id, float z) = 0;
     virtual void draw(const Draw& d, uint32_t first_index, uint32_t count) = 0;
