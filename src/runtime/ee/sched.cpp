@@ -28,6 +28,7 @@
 #define MINICORO_IMPL
 #include "minicoro.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -492,6 +493,23 @@ extern "C" void rt_backedge(void) {
     g_cyc_backedge += kBackedgeInterval * g_backedge_cycles;
     rt_clock_tick(kBackedgeInterval * g_backedge_cycles);
     rt_intc_deliver();
+}
+
+/* The idle thread counts r3 up to r17 and stores it at gp-0x49F0 on every
+ * turn. Advance the count to the turn that bills the clock, or to the last
+ * one that loops, and bill that turn: what every other thread can observe is
+ * unchanged. */
+extern "C" void rt_idle_backedge(R5900Context* ctx) {
+    const uint64_t to_tick = kBackedgeInterval - 1 - (g_backedges & (kBackedgeInterval - 1));
+    const uint32_t count = ctx->r[3].u32x[0];
+    const uint32_t limit = ctx->r[17].u32x[0];
+    const uint32_t skip = (uint32_t)std::min<uint64_t>(to_tick, count < limit ? limit - count : 0);
+    if (skip) {
+        g_backedges += skip;
+        ctx->r[3].u64x[0] = (uint64_t)(int64_t)(int32_t)(count + skip);
+        rt_gwrite32(ctx->r[28].u32x[0] - 0x49F0u, count + skip);
+    }
+    rt_backedge();
 }
 
 /* ---- scheduler core ------------------------------------------------------ */

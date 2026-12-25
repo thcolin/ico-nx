@@ -36,6 +36,10 @@ use crate::flow::{classify, is_control, Flow};
 use crate::ops::{self, ru32, OpStats};
 
 /// One function inside a group.
+/// Conditional branch closing the retail idle thread's busy loop. It gets
+/// rt_idle_backedge (src/runtime/ee/sched.cpp) instead of rt_backedge.
+const IDLE_BRANCH: u32 = 0x0010_217C;
+
 pub struct Member<'a> {
     pub ident: String,
     pub vram: u32,
@@ -334,6 +338,9 @@ pub fn emit_group(g: &Group<'_>, r: &Resolver<'_>) -> Result<(String, GroupStats
                     // Taken backward branches call rt_backedge (liveness for
                     // RAM-only spin loops); forward branches and calls do not.
                     let arm = match resolve(target)? {
+                        Dest::Local(t) if vram == IDLE_BRANCH => {
+                            format!("rt_idle_backedge(ctx); goto L_{t:08X};")
+                        }
                         Dest::Local(t) if t <= vram => format!("rt_backedge(); goto L_{t:08X};"),
                         Dest::Local(t) => format!("goto L_{t:08X};"),
                         Dest::Tail(fi) => {

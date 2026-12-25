@@ -116,6 +116,10 @@ void rt_bad_indirect(uint32_t target, uint32_t caller_vram);
  * pending-delivery path MMIO reads use. */
 void rt_backedge(void);
 
+/* The idle thread's busy loop. Same clock billing and delivery points as
+ * rt_backedge, without running the iterations in between. */
+void rt_idle_backedge(R5900Context* ctx);
+
 /* ---- VU1 --------------------------------------------------------------- */
 
 /* XGKICK: qw_addr is a quadword address into vu->mem; the runtime parses the
