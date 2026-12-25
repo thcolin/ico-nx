@@ -755,14 +755,18 @@ private:
         const float fix = (float)(alpha >> 32 & 255) / 128.0f;
         if (C == 1) WARN_ONCE("blend by destination alpha (ALPHA %02x)", (unsigned)alpha & 255);
         const float cs = (A == 0) - (float)(B == 0), cd = (A == 1) - (float)(B == 1);
-        if (cs < 0) WARN_ONCE("blend subtracts the source (ALPHA %02x)", (unsigned)alpha & 255);
         float* k = b.d.u.blend;
         k[0] = D == 0; k[2] = D == 1;
         if (C == 0) { k[1] = cs; k[3] = cd; }
         else { k[0] += cs * fix; k[2] += cd * fix; k[1] = k[3] = 0; }
         const bool pabe = m_regs.read(GS_REG_PABE) & 1;
         b.d.u.alpha[3] = pabe ? 1.0f : 0.0f;
-        if (k[3] != 0 || pabe) b.d.blend = Blend::Dual;
+        if (k[1] < 0 || k[0] < 0) {
+            /* Cd - Cs * factor is the one form with a minus the ROP has. */
+            if (k[0] > 0 || k[1] > 0 || k[2] != 1 || k[3] != 0 || pabe) WARN_ONCE("blend subtracts the source (ALPHA %02x)", (unsigned)alpha & 255);
+            k[0] = -k[0]; k[1] = -k[1];
+            b.d.blend = Blend::Sub;
+        } else if (k[3] != 0 || pabe) b.d.blend = Blend::Dual;
         else if (k[2] == 1) b.d.blend = Blend::Add;
         else { b.d.blend = Blend::Const; b.d.blend_const = std::clamp(k[2], 0.0f, 1.0f); }
     }
@@ -791,7 +795,6 @@ private:
         if (z.psm != GS_PSMZ32) WARN_ONCE("ZBUF psm %02x drawn as 32-bit", z.psm);
         if (p.fge) WARN_ONCE("fog primitive drawn without fog");
         if (p.aa1 && m_prim != 6) WARN_ONCE("AA1 ignored on primitive %u", m_prim);
-        if (m_regs.read(GS_REG_FBA_1 + c) & 1) WARN_ONCE("FBA ignored");
         if (m_regs.read(GS_REG_DTHE) & 1) WARN_ONCE("dithering ignored");
         if (m_regs.read(GS_REG_SCANMSK) & 2) WARN_ONCE("SCANMSK ignored");
 
@@ -819,6 +822,7 @@ private:
         u.blend[0] = 1;
         u.alpha[1] = 255;
         u.fx[3] = 1e9f;
+        if (m_regs.read(GS_REG_FBA_1 + c) & 1) u.func[3] = 128;
 
         if (p.tme) { bind_source(b, c); if (b.skip) { adopt(b); return; } }
         else u.fx[0] = kFxNone;

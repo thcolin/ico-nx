@@ -225,7 +225,8 @@ public:
         c.bindColorState(cs.setBlendEnable(0, d.blend != Blend::Off));
         if (d.blend != Blend::Off) {
             dk::BlendState bs;
-            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Add ? DkBlendFactor_One : d.blend == Blend::Const ? DkBlendFactor_ConstColor : DkBlendFactor_Src1Color,
+            bs.setOps(d.blend == Blend::Sub ? DkBlendOp_RevSub : DkBlendOp_Add, DkBlendOp_Add);
+            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Add || d.blend == Blend::Sub ? DkBlendFactor_One : d.blend == Blend::Const ? DkBlendFactor_ConstColor : DkBlendFactor_Src1Color,
                           DkBlendFactor_One, DkBlendFactor_Zero);
             c.bindBlendStates(0, bs);
             c.setBlendConst(d.blend_const, d.blend_const, d.blend_const, 1);

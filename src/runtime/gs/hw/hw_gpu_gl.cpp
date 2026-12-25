@@ -137,7 +137,8 @@ public:
         else {
             glEnable(GL_BLEND);
             glBlendColor(d.blend_const, d.blend_const, d.blend_const, 1);
-            glBlendFuncSeparate(GL_ONE, d.blend == Blend::Add ? GL_ONE : d.blend == Blend::Const ? GL_CONSTANT_COLOR : GL_SRC1_COLOR, GL_ONE, GL_ZERO);
+            glBlendEquationSeparate(d.blend == Blend::Sub ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_ONE, d.blend == Blend::Add || d.blend == Blend::Sub ? GL_ONE : d.blend == Blend::Const ? GL_CONSTANT_COLOR : GL_SRC1_COLOR, GL_ONE, GL_ZERO);
         }
         glUseProgram(m_prog[(int)d.shader]);
         for (GLuint i = 0; i < 3; ++i) glBindTextureUnit(i, d.tex[i] ? m_tex[d.tex[i]].id : 0);

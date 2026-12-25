@@ -28,7 +28,7 @@ struct Uniforms {
     float blend[4];  /* Cs factor = x + y * As, Cd factor = z + w * As */
     float tex[4];    /* LOD offset, TA0 or -1, colour modulate, highlight */
     float alpha[4];  /* passing interval lo, hi, inverted, PABE */
-    float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, unused */
+    float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, w = 128 for FBA */
     float fx[4];     /* effect source mode, destination alpha test, depth to index, Z limit */
     float size[4];   /* native target w, h, native source w, h */
 };
@@ -36,8 +36,9 @@ struct Uniforms {
 enum class Format : uint8_t { Rgba8, Depth };
 enum class Shader : uint8_t { Flat, Count, Tex, TexTest, Effect };
 constexpr int kShaders = 5;
-/* Every mode is Cs * 1 + Cd * factor on colour, source alpha kept as is. */
-enum class Blend : uint8_t { Off, Add, Const, Dual };
+/* Every mode is Cs * 1 + Cd * factor on colour, source alpha kept as is; Sub
+ * is Cd - Cs. */
+enum class Blend : uint8_t { Off, Add, Sub, Const, Dual };
 
 /* Effect source modes, Uniforms::fx[0]. */
 enum : int { kFxPlain = 0, kFxNone = 1, kFxAem24 = 2, kFxCount24 = 3, kFxDepthIndex = 4 };

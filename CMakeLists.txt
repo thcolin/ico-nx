@@ -76,6 +76,7 @@ set(ICORECOMP_RUNTIME_SOURCES
     src/runtime/sif/mc.cpp
     src/runtime/guest/menu_nav.cpp
     src/runtime/guest/boot_trace.cpp
+    src/runtime/guest/stage_jump.cpp
     src/runtime/guest/achievements.cpp
     src/runtime/guest/widescreen.cpp
     src/runtime/host/input.cpp

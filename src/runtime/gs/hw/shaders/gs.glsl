@@ -81,7 +81,7 @@ void main() {
 #if defined(FS_COUNT)
     // Cs + Cd modulo 256 cannot blend: additions go to red, subtractions to green.
     float v = floor(v_rgba.r + 0.5);
-    o_color = vec4(v < 128.0 ? v : 0.0, v < 128.0 ? 0.0 : 256.0 - v, 0.0, v_rgba.a) / 255.0;
+    o_color = vec4(v < 128.0 ? v : 0.0, v < 128.0 ? 0.0 : 256.0 - v, 0.0, max(v_rgba.a, u.func.w)) / 255.0;
     o_factor = vec4(1.0);
 #else
 #if defined(FS_EFFECT)
@@ -103,7 +103,7 @@ void main() {
     if (u.alpha.w > 0.0 && c.a < 128.0) { cs = 1.0; cd = 0.0; }
     // The GS truncates the blended sum and the ROP rounds it: truncating this
     // half keeps the many full-screen passes from brightening the picture.
-    o_color = vec4(floor(c.rgb * cs + 0.02), c.a) / 255.0;
+    o_color = vec4(floor(c.rgb * cs + 0.02), c.a + (c.a < u.func.w ? 128.0 : 0.0)) / 255.0;
     o_factor = vec4(cd);
 #endif
 }
