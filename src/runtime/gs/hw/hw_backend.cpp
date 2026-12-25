@@ -782,7 +782,16 @@ private:
             b.d.blend = Blend::Sub;
         } else if (k[3] != 0 || pabe) b.d.blend = Blend::Dual;
         else if (k[2] == 1) b.d.blend = Blend::Add;
-        else { b.d.blend = Blend::Const; b.d.blend_const = std::clamp(k[2], 0.0f, 1.0f); }
+        else if (k[2] < 0 && b.sprite) {
+            b.d.blend = Blend::Off;
+            b.d.shader = Shader::Effect;
+            b.d.tex[2] = b.color->tex;
+            b.single = true;
+        } else {
+            if (k[2] < 0) WARN_ONCE("blend factor past one on triangles, clamped (ALPHA %02x FIX %02x)", (unsigned)alpha & 255, (unsigned)(alpha >> 32 & 255));
+            b.d.blend = Blend::Const;
+            b.d.blend_const = std::clamp(k[2], 0.0f, 1.0f);
+        }
     }
 
     /* Rebuilds the batch from the registers. `rows` is how far down a sprite

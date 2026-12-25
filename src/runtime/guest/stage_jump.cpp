@@ -20,19 +20,17 @@
 namespace {
 
 constexpr uint32_t kForceSwitch = 0x001A8DD8;
+constexpr uint32_t kLoadStage = 0x001A85E0;
 constexpr uint32_t kSetActors = 0x00146F40;
 constexpr int kNewGameStage = 41; /* STGOP2, the ride through the forest */
 
 int g_stage = 0;
 recomp_fn_t g_switch = nullptr;
+recomp_fn_t g_load = nullptr;
 
 void switch_stage(R5900Context* ctx) {
     const int asked = ctx->r[4].s32x[0];
-    if (!g_stage || asked != kNewGameStage) {
-        rt_log_info("stage", "stage %d requested", asked);
-        g_switch(ctx);
-        return;
-    }
+    if (!g_stage || asked != kNewGameStage) { g_switch(ctx); return; }
     const uint64_t stage = (uint64_t)g_stage;
     g_stage = 0;
     ctx->r[4].u64x[0] = stage;
@@ -43,6 +41,13 @@ void switch_stage(R5900Context* ctx) {
     rt_log_info("stage", "new game opens stage %d (ICORECOMP_STAGE)", (int)stage);
 }
 
+/* start_stage_Load_thread, which every stage goes through: the log says where
+ * the game went on to by itself. */
+void load_stage(R5900Context* ctx) {
+    rt_log_info("stage", "stage %d loads", ctx->r[4].s32x[0]);
+    g_load(ctx);
+}
+
 } // namespace
 
 void rt_stage_jump_install() {
@@ -50,5 +55,8 @@ void rt_stage_jump_install() {
     if (!v || !*v) return;
     g_stage = std::atoi(v);
     g_switch = g_functab[RECOMP_FUNC_IDX(kForceSwitch)];
-    if (g_switch) rt_override(kForceSwitch, switch_stage);
+    g_load = g_functab[RECOMP_FUNC_IDX(kLoadStage)];
+    if (!g_switch || !g_load) return;
+    rt_override(kForceSwitch, switch_stage);
+    rt_override(kLoadStage, load_stage);
 }
