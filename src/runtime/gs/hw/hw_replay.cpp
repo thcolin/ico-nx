@@ -6,7 +6,7 @@
  * Writes the last picture the capture shows and prints the counters. --null
  * runs the core without a GPU, which is how its own CPU time is measured.
  *
- * On the Switch it is a homebrew that plays sdmc:/switch/ico-gs/test.gs in a
+ * On the Switch it is a homebrew that plays sdmc:/switch/ico/gs/test.gs in a
  * loop on screen until + is held, and writes the same counters, GPU time
  * included, to log.txt beside it.
  */
@@ -80,7 +80,7 @@ struct Replay final : gsr::DumpSink {
 
 #ifdef __SWITCH__
 int main() {
-    if (!std::freopen("sdmc:/switch/ico-gs/log.txt", "w", stdout)) return 1;
+    if (!std::freopen("sdmc:/switch/ico/gs/log.txt", "w", stdout)) return 1;
     dup2(fileno(stdout), fileno(stderr));
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -93,7 +93,7 @@ int main() {
             Replay r;
             r.b = backend.get();
             char err[256];
-            if (!gsr::dump_parse("sdmc:/switch/ico-gs/test.gs", r, err, sizeof err, nullptr)) { std::printf("%s\n", err); break; }
+            if (!gsr::dump_parse("sdmc:/switch/ico/gs/test.gs", r, err, sizeof err, nullptr)) { std::printf("%s\n", err); break; }
             if (r.frames < 3) break;
             Replay::line("mean", r.total, r.frames - 2);
             std::printf("worst field %.2f ms CPU, GPU %.2f ms per picture drawn\n", r.worst / 1e6, r.gpu_ns / 1e6 / (r.pictures ? r.pictures : 1));
