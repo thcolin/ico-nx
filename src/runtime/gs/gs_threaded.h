@@ -202,6 +202,7 @@ private:
     std::atomic<uint64_t> m_head{0};
     std::atomic<uint64_t> m_tail{0};
     uint64_t m_reserved_head = 0; /* producer-private: head after the record being filled */
+    uint32_t m_reserved_kind = 0;
 
     /* Worker plumbing. m_mu guards nothing but the two condition variables:
      * the ring itself is lock free. What makes a wakeup impossible to lose is

@@ -130,6 +130,7 @@ constexpr uint32_t kRecordAlign = 16;
  * enough that a wait about to be notified anyway almost never spends a
  * wakeup on it. */
 constexpr auto kWaitStep = std::chrono::milliseconds(2);
+constexpr uint64_t kWakeBytes = 64u << 10;
 
 /* How long the field sync point waits before it says out loud that the
  * consumer has stopped making progress. Long enough that no shader compile,
@@ -431,6 +432,7 @@ uint8_t* ThreadedBackend::begin_record(uint32_t kind, uint64_t arg, uint64_t pay
         const RecHeader h = { kind, uint32_t(size), arg };
         std::memcpy(m_buf + offset, &h, sizeof(h));
         m_reserved_head = head + size;
+        m_reserved_kind = kind;
         return m_buf + offset + sizeof(RecHeader);
     }
 }
@@ -443,7 +445,14 @@ void ThreadedBackend::commit() {
     if (m_mode == Mode::Inline) {
         drain();
     } else if (m_mode == Mode::Worker) {
-        wake_consumer();
+        /* A wakeup is two system calls, and the game sends hundreds of small
+         * packets a field to a consumer faster than it is. A packet alone
+         * waits for company, or for the consumer's own poll; every other
+         * record, the vsync first of all, wakes it at once. */
+        const bool packet = m_reserved_kind == kGif || m_reserved_kind == kPriv;
+        if (!packet || m_reserved_head - m_tail.load(std::memory_order_relaxed) >= kWakeBytes) {
+            wake_consumer();
+        }
     }
 }
 
