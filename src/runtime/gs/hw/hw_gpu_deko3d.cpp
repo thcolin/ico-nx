@@ -155,7 +155,7 @@ public:
 
     uint32_t create(uint32_t w, uint32_t h, uint32_t levels, Format f, bool target) override {
         dk::ImageLayout layout;
-        dk::ImageLayoutMaker{m_dev}.setFlags(target ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : 0)
+        dk::ImageLayoutMaker{m_dev}.setFlags(target ? DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression : 0)
             .setFormat(f == Format::Depth ? DkImageFormat_ZF32 : DkImageFormat_RGBA8_Unorm)
             .setDimensions(w, h).setMipLevels(levels).initialize(layout);
         auto image = new_image(layout, w, h, f == Format::Depth);
@@ -179,9 +179,20 @@ public:
     void upload(uint32_t id, uint32_t level, uint32_t w, uint32_t h, const uint32_t* rgba) override {
         const Arena::Piece p = slot().data.take(m_dev, w * h * 4, 256, kChunk);
         std::memcpy((uint8_t*)dkMemBlockGetCpuAddr(p.mem) + p.offset, rgba, (size_t)w * h * 4);
+        /* A picture that is written again may still be read by the draws
+         * before this point; a fresh one cannot. */
+        if (m_images[id]->filled >> level & 1) cmd().barrier(DkBarrier_Full, 0);
+        m_images[id]->filled |= 1u << level;
         dk::ImageView view{m_images[id]->image};
         view.setMipLevels((uint8_t)level, 1);
         cmd().copyBufferToImage({dkMemBlockGetGpuAddr(p.mem) + p.offset, 0, 0}, view, {0, 0, 0, w, h, 1});
+        m_copied = true;
+    }
+
+    void copy(uint32_t from, uint32_t to, uint32_t w, uint32_t h) override {
+        const DkImageRect r{0, 0, 0, w, h, 1};
+        cmd().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        cmd().copyImage(dk::ImageView{m_images[from]->image}, r, dk::ImageView{m_images[to]->image}, r);
         m_copied = true;
     }
 
@@ -198,6 +209,7 @@ public:
     void clear_color(uint32_t id, uint32_t rgba) override {
         bind_targets(id, 0);
         full_scissor(id);
+        cmd().bindColorWriteState(dk::ColorWriteState{});
         cmd().clearColor(0, DkColorMask_RGBA, (rgba & 255) / 255.0f, (rgba >> 8 & 255) / 255.0f, (rgba >> 16 & 255) / 255.0f, (rgba >> 24) / 255.0f);
         m_images[id]->written = true;
     }
@@ -221,11 +233,14 @@ public:
         static const DkCompareOp kFunc[4] = {DkCompareOp_Never, DkCompareOp_Always, DkCompareOp_Gequal, DkCompareOp_Greater};
         ds.setDepthTestEnable(d.depth != 0).setDepthWriteEnable(d.depth && d.zwrite).setDepthCompareOp(kFunc[d.ztst]);
         c.bindDepthStencilState(ds);
+        dk::ColorWriteState cw;
+        c.bindColorWriteState(cw.setMask(0, d.alpha_write ? DkColorMask_RGBA : DkColorMask_RGB));
         dk::ColorState cs;
         c.bindColorState(cs.setBlendEnable(0, d.blend != Blend::Off));
         if (d.blend != Blend::Off) {
             dk::BlendState bs;
-            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Add ? DkBlendFactor_One : d.blend == Blend::Const ? DkBlendFactor_ConstColor : DkBlendFactor_Src1Color,
+            bs.setOps(d.blend == Blend::Sub ? DkBlendOp_RevSub : DkBlendOp_Add, DkBlendOp_Add);
+            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Add || d.blend == Blend::Sub ? DkBlendFactor_One : d.blend == Blend::Const ? DkBlendFactor_ConstColor : DkBlendFactor_Src1Color,
                           DkBlendFactor_One, DkBlendFactor_Zero);
             c.bindBlendStates(0, bs);
             c.setBlendConst(d.blend_const, d.blend_const, d.blend_const, 1);
@@ -263,6 +278,7 @@ private:
         ImagePool::Slice mem;
         uint32_t w = 0, h = 0;
         bool depth = false;
+        uint32_t filled = 0;  /* levels uploaded once */
         bool written = false; /* rendered to since the last image barrier */
     };
     struct Slot {

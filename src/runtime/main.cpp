@@ -49,6 +49,7 @@
 #include "ee/kernel.h"
 #include "gs/gs_backend.h"
 #include "guest/achievements.h"
+#include "guest/stage_jump.h"
 #include "host/settings.h"
 #include "host/window.h"
 #include "hw/hw.h"
@@ -779,6 +780,7 @@ int main(int argc, char** argv) {
 
 #ifdef ICORECOMP_HAVE_GENERATED
     g_functab_init();
+    rt_stage_jump_install();
     rt_log_info("main", "generated code linked: g_functab_init() called");
 #else
     rt_log_info("main", "stub build: no generated code linked; g_functab is empty");

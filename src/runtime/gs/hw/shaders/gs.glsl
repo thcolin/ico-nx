@@ -7,6 +7,7 @@ layout(std140, binding = 0) uniform U {
     vec4 func;
     vec4 fx;
     vec4 size;
+    vec4 edge;
 } u;
 
 #ifdef STAGE_VERTEX
@@ -41,8 +42,11 @@ vec4 texture_function(vec4 ct) {
 }
 
 vec4 sample_plain() {
+    vec2 uv = min(v_stq.xy / v_stq.z, u.edge.xy);
+    // The GS places a texel to a sixteenth; twenty blurs in a row show it.
+    if (u.edge.z > 0.0) uv = floor(uv * u.edge.zw + 0.02) / u.edge.zw;
     float lod = u.tex.x - log2(max(abs(v_stq.z), 1e-30));
-    vec4 ct = floor(textureLod(t_source, v_stq.xy / v_stq.z, lod) * 255.0 + 0.5);
+    vec4 ct = floor(textureLod(t_source, uv, lod) * 255.0 + 0.5);
     if (u.tex.y >= 0.0) ct.a = u.tex.y;
     return ct;
 }
@@ -81,14 +85,13 @@ void main() {
 #if defined(FS_COUNT)
     // Cs + Cd modulo 256 cannot blend: additions go to red, subtractions to green.
     float v = floor(v_rgba.r + 0.5);
-    o_color = vec4(v < 128.0 ? v : 0.0, v < 128.0 ? 0.0 : 256.0 - v, 0.0, v_rgba.a) / 255.0;
+    o_color = vec4(v < 128.0 ? v : 0.0, v < 128.0 ? 0.0 : 256.0 - v, 0.0, max(v_rgba.a, u.func.w)) / 255.0;
     o_factor = vec4(1.0);
 #else
 #if defined(FS_EFFECT)
-    if (u.fx.y > 0.0) {
-        float a = texelFetch(t_target, ivec2(v_pos * vec2(textureSize(t_target, 0))), 0).a;
-        if ((a > 0.5) != (u.fx.y > 1.0)) discard;
-    }
+    vec4 dst = vec4(0.0);
+    if (u.fx.y > 0.0 || u.blend.z < 0.0) dst = texelFetch(t_target, ivec2(v_pos * vec2(textureSize(t_target, 0))), 0);
+    if (u.fx.y > 0.0 && (dst.a > 0.5) != (u.fx.y > 1.0)) discard;
     vec4 c = u.fx.x == 1.0 ? floor(v_rgba + 0.02) : texture_function(source());
 #elif defined(FS_TEX)
     vec4 c = texture_function(sample_plain());
@@ -101,9 +104,13 @@ void main() {
     float as = c.a / 128.0;
     float cs = u.blend.x + u.blend.y * as, cd = u.blend.z + u.blend.w * as;
     if (u.alpha.w > 0.0 && c.a < 128.0) { cs = 1.0; cd = 0.0; }
+#ifdef FS_EFFECT
+    // A factor past one is a sharpening: Cd counts negatively, no ROP does it.
+    if (u.blend.z < 0.0) c.rgb = clamp(c.rgb * cs + dst.rgb * 255.0 * cd, 0.0, 255.0), cs = 1.0;
+#endif
     // The GS truncates the blended sum and the ROP rounds it: truncating this
     // half keeps the many full-screen passes from brightening the picture.
-    o_color = vec4(floor(c.rgb * cs + 0.02), c.a) / 255.0;
+    o_color = vec4(floor(c.rgb * cs + 0.02), c.a + (c.a < u.func.w ? 128.0 : 0.0)) / 255.0;
     o_factor = vec4(cd);
 #endif
 }

@@ -35,6 +35,7 @@ class NullGpu final : public Gpu {
     void destroy(uint32_t) override {}
     void upload(uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*) override {}
     Stream next_stream() override { return {v.data(), i.data(), (uint32_t)v.size(), (uint32_t)i.size()}; }
+    void copy(uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void clear_color(uint32_t, uint32_t) override {}
     void clear_depth(uint32_t, float) override {}
     void draw(const Draw&, uint32_t, uint32_t) override {}

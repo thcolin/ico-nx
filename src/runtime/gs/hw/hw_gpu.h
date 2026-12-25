@@ -28,16 +28,19 @@ struct Uniforms {
     float blend[4];  /* Cs factor = x + y * As, Cd factor = z + w * As */
     float tex[4];    /* LOD offset, TA0 or -1, colour modulate, highlight */
     float alpha[4];  /* passing interval lo, hi, inverted, PABE */
-    float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, unused */
+    float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, w = 128 for FBA */
     float fx[4];     /* effect source mode, destination alpha test, depth to index, Z limit */
     float size[4];   /* native target w, h, native source w, h */
+    float edge[4];   /* last coordinate a clamped texture may sample s, t, sixteenths of
+                      * a native texel per unit of s, t, or 0 */
 };
 
 enum class Format : uint8_t { Rgba8, Depth };
 enum class Shader : uint8_t { Flat, Count, Tex, TexTest, Effect };
 constexpr int kShaders = 5;
-/* Every mode is Cs * 1 + Cd * factor on colour, source alpha kept as is. */
-enum class Blend : uint8_t { Off, Add, Const, Dual };
+/* Every mode is Cs * 1 + Cd * factor on colour, source alpha kept as is; Sub
+ * is Cd - Cs. */
+enum class Blend : uint8_t { Off, Add, Sub, Const, Dual };
 
 /* Effect source modes, Uniforms::fx[0]. */
 enum : int { kFxPlain = 0, kFxNone = 1, kFxAem24 = 2, kFxCount24 = 3, kFxDepthIndex = 4 };
@@ -55,8 +58,10 @@ struct Draw {
     int32_t scissor[4] = {};   /* x, y, w, h in target texels */
     Shader shader = Shader::Flat;
     Blend blend = Blend::Off;
+    bool alpha_write = true;
     uint8_t ztst = 1;          /* GS code: 1 always, 2 gequal, 3 greater */
     bool zwrite = false;
+    uint8_t pad[3] = {};       /* draws are compared as bytes */
     float blend_const = 0;
     Uniforms u{};
 };
@@ -74,6 +79,9 @@ public:
     virtual uint32_t create(uint32_t w, uint32_t h, uint32_t levels, Format f, bool target) = 0;
     virtual void destroy(uint32_t id) = 0;
     virtual void upload(uint32_t id, uint32_t level, uint32_t w, uint32_t h, const uint32_t* rgba) = 0;
+
+    /* Colour targets of the same width, first rows. */
+    virtual void copy(uint32_t from, uint32_t to, uint32_t w, uint32_t h) = 0;
 
     /* The mapped memory draws index into; a new one starts empty. */
     virtual Stream next_stream() = 0;

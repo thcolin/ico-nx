@@ -78,6 +78,7 @@ struct Upload {
     uint64_t hash = 0;
     const BlockList* blocks = nullptr;
     uint32_t owned = 0;
+    bool canvas = false; /* a movie picture, laid down in 16x16 tiles */
 };
 
 struct Target {
@@ -198,10 +199,10 @@ public:
                 m_queued = 0;
                 m_prim = (uint32_t)v & 7;
                 break;
-            case GS_REG_TEX0_1: case GS_REG_TEX0_2: load_clut(v); break;
+            case GS_REG_TEX0_1: case GS_REG_TEX0_2: v = plain_cpsm(v); load_clut(v); break;
             case GS_REG_TEX2_1: case GS_REG_TEX2_2:
                 a -= GS_REG_TEX2_1 - GS_REG_TEX0_1;
-                v = apply_tex2(m_regs.read(a), v);
+                v = plain_cpsm(apply_tex2(m_regs.read(a), v));
                 load_clut(v);
                 break;
             case GS_REG_TRXDIR: m_regs.write(a, v); transfer((uint32_t)v & 3); return;
@@ -223,6 +224,7 @@ public:
             return;
         }
         Upload& u = m_uploads[m_receiving];
+        if (u.canvas) { tile_data(u, data, qwords); return; }
         const size_t want = upload_bytes(u), have = u.data.size();
         const size_t n = std::min<size_t>(want - have, qwords * 16ull);
         u.data.insert(u.data.end(), data, data + n);
@@ -230,6 +232,10 @@ public:
     }
 
 private:
+    /* The cliff names a 24-bit palette; the unit reads it as a 32-bit one. */
+    static uint64_t plain_cpsm(uint64_t tex0) {
+        return (tex0 >> 51 & 15) == GS_PSMCT24 ? tex0 & ~(1ull << 51) : tex0;
+    }
     static uint64_t now() {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -408,7 +414,7 @@ private:
         m_dirty = true;
         if (m_receiving) { /* abandoned half way */
             WARN_ONCE("host to local transfer interrupted");
-            m_free_uploads.push_back(m_receiving);
+            if (!m_uploads[m_receiving].canvas) m_free_uploads.push_back(m_receiving);
             m_receiving = 0;
         }
         const Bitbltbuf b = decode_bitbltbuf(m_regs.read(GS_REG_BITBLTBUF));
@@ -425,9 +431,7 @@ private:
         const BlockList& l = block_list(b.dpsm, b.dbw, p.dsax + s.rrw, p.dsay + s.rrh);
         const bool index = b.dpsm == GS_PSMT8 || b.dpsm == GS_PSMT4;
         if (!p.dsax && !p.dsay && l.whole && (index || s.rrw * s.rrh > 1024)) {
-            uint16_t id;
-            if (m_free_uploads.empty()) { id = (uint16_t)m_uploads.size(); m_uploads.emplace_back(); }
-            else { id = m_free_uploads.back(); m_free_uploads.pop_back(); }
+            const uint16_t id = new_upload();
             Upload& u = m_uploads[id];
             u.bp = b.dbp; u.bw = b.dbw; u.psm = b.dpsm; u.w = s.rrw; u.h = s.rrh;
             u.data.clear();
@@ -437,6 +441,8 @@ private:
             m_receiving = id;
             return;
         }
+        if (b.dpsm == GS_PSMCT32 && b.dbw >= 10 && s.rrw == 16 && s.rrh == 16 && !(p.dsax & 15) && !(p.dsay & 15)
+            && p.dsax + 16 <= b.dbw * 64 && p.dsay + 16 <= kCanvasRows) { start_tile(b.dbp, b.dbw, p.dsax, p.dsay); return; }
         /* Palettes and odd rectangles: straight into local memory. */
         for (uint16_t r : l.rel) {
             const uint32_t k = (b.dbp + r) & kBlockMask;
@@ -448,6 +454,45 @@ private:
             set_owner(k, 0);
         }
         m_engine.trxdir(GS_XDIR_HOST_TO_LOCAL, m_regs, m_mem);
+    }
+
+    uint16_t new_upload() {
+        uint16_t id;
+        if (m_free_uploads.empty()) { id = (uint16_t)m_uploads.size(); m_uploads.emplace_back(); }
+        else { id = m_free_uploads.back(); m_free_uploads.pop_back(); }
+        m_uploads[id].canvas = false;
+        return id;
+    }
+
+    /* A movie picture arrives as 1350 tiles of 16 by 16. They gather in one
+     * upload as large as the biggest picture on the disc, 720x576. */
+    static constexpr uint32_t kCanvasRows = 576;
+    void start_tile(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+        const Upload& c = m_uploads[m_canvas];
+        if (!m_canvas || !c.canvas || !c.owned || c.bp != bp || c.bw != bw) {
+            m_canvas = new_upload();
+            Upload& u = m_uploads[m_canvas];
+            u.bp = bp; u.bw = bw; u.psm = GS_PSMCT32; u.w = bw * 64; u.h = kCanvasRows;
+            u.blocks = &block_list(GS_PSMCT32, bw, u.w, u.h);
+            u.owned = 0;
+            u.canvas = true;
+            u.data.assign(upload_bytes(u), 0);
+        }
+        m_tile_x = x; m_tile_y = y; m_tile_bytes = 0;
+        m_receiving = m_canvas;
+    }
+    void tile_data(Upload& u, const uint8_t* data, uint32_t qwords) {
+        for (; qwords && m_tile_bytes < 1024; --qwords, data += 16, m_tile_bytes += 16)
+            std::memcpy(&u.data[((m_tile_y + m_tile_bytes / 64) * u.w + m_tile_x) * 4 + m_tile_bytes % 64], data, 16);
+        if (m_tile_bytes < 1024) return;
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t i = (m_tile_y / 8 + k / 2) * (u.w / 8) + m_tile_x / 8 + k % 2;
+            const uint32_t b = (u.bp + u.blocks->rel[i]) & kBlockMask;
+            set_owner(b, m_receiving);
+            m_fresh[b] = false;
+        }
+        m_receiving = 0;
+        m_canvas_dirty = m_dirty = true;
     }
 
     void finish_upload() {
@@ -514,13 +559,15 @@ private:
         const uint32_t w = (dp.dw + 1) / (dp.magh + 1), lines = (dp.dh + 1) / (dp.magv + 1);
         if (w < 64 || lines < 64) return;
         float sx = 1, sy = 1, dy = 1;
-        if (!m_cfg.native) {
+        /* Only the movies are interlaced, and a movie has no more detail to
+         * give than its own 720 pixels. */
+        if (!m_cfg.native && !sm.interlaced) {
             const double aspect = m_aspect > 0 ? m_aspect : 4.0 / 3.0;
             sx = (float)std::min<double>(m_cfg.out_w, std::round(m_cfg.out_h * aspect)) / w;
             /* The drawing buffer has the lines of an interlaced raster; the
              * display buffer has the lines the circuit reads. */
-            sy = (float)m_cfg.out_h / (sm.interlaced ? lines : lines * 2);
-            dy = (float)m_cfg.out_h / (sm.interlaced && sm.ffmd ? lines / 2 : lines);
+            sy = (float)m_cfg.out_h / (lines * 2);
+            dy = (float)m_cfg.out_h / lines;
         }
         if (sx == m_sx && sy == m_sy && dy == m_dy && fb.fbp == m_display_fbp) return;
         m_sx = sx; m_sy = sy; m_dy = dy; m_display_fbp = fb.fbp;
@@ -555,14 +602,17 @@ private:
         Target& t = target_slot(fbp, fbw, depth ? kDepth : kColor);
         h = std::min((h + 63) & ~63u, 1024u);
         if (t.tex && t.h >= h) return t;
-        if (t.tex) {
-            WARN_ONCE("target %03x grows from %u to %u lines and loses its picture", fbp, t.h, h);
-            m_gpu->destroy(t.tex);
-        }
+        const uint32_t old = t.tex, old_rows = t.th;
         t.w = fbw * 64; t.h = h;
         set_size(t);
         t.tex = m_gpu->create(t.tw, t.th, 1, depth ? Format::Depth : Format::Rgba8, true);
         if (depth) m_gpu->clear_depth(t.tex, 0); else m_gpu->clear_color(t.tex, 0);
+        if (old) {
+            /* A later pass reaches lower than the first did. The depth is
+             * cleared at the start of every picture and is not carried. */
+            if (!depth) m_gpu->copy(old, t.tex, t.tw, old_rows);
+            m_gpu->destroy(old);
+        }
         t.writes++;
         t.count = false;
         return t;
@@ -708,9 +758,16 @@ private:
         Target* src = o & kTargetBit ? &m_targets[o & ~kTargetBit] : nullptr;
         if (src && src->fbp * 32 == bp && src->fbw == gs_tex0_tbw(lo)
             && (psm == GS_PSMCT32 || psm == GS_PSMCT24 || (psm == GS_PSMT8H && src->z_source))) {
-            b.uv_u = 1.0f / (16.0f * src->w); b.uv_v = 1.0f / (16.0f * src->h);
-            b.st_s = w / src->w; b.st_t = h / src->h;
-            u.size[2] = (float)src->w; u.size[3] = (float)src->h;
+            /* A depth copy has no texels: the size that counts is the one of
+             * the depth buffer it stands for. */
+            const Target& real = src->z_source ? *src->z_source : *src;
+            b.uv_u = 1.0f / (16.0f * real.w); b.uv_v = 1.0f / (16.0f * real.h);
+            b.st_s = w / real.w; b.st_t = h / real.h;
+            u.size[2] = (float)real.w; u.size[3] = (float)real.h;
+            /* The texture may be only the top of the target. */
+            if (real.tw == real.w && gs_tex1_mmag(t1)) { u.edge[2] = 16.0f * real.w; u.edge[3] = 16.0f * real.h; }
+            if (wms && w < real.w) u.edge[0] = w / real.w - 0.5f / real.tw;
+            if (wmt && h < real.h) u.edge[1] = h / real.h - 0.5f / real.th;
             b.tamin = 0; b.tamax = 255;
             u.tex[0] = -1e6f;
             if (src->z_source) {
@@ -740,6 +797,22 @@ private:
             b.shift_nearest = !gs_tex1_mmag(t1);
             return;
         }
+        if (o && o == m_canvas && m_uploads[o].canvas && m_uploads[o].bp == bp && m_uploads[o].bw == gs_tex0_tbw(lo) && psm == GS_PSMCT32) {
+            const Upload& c = m_uploads[o];
+            if (m_canvas_w != c.w) {
+                if (m_canvas_tex) m_gpu->destroy(m_canvas_tex);
+                m_canvas_tex = m_gpu->create(c.w, c.h, 1, Format::Rgba8, false);
+                m_canvas_w = c.w;
+                m_canvas_dirty = true;
+            }
+            if (m_canvas_dirty) { m_gpu->upload(m_canvas_tex, 0, c.w, c.h, (const uint32_t*)c.data.data()); m_canvas_dirty = false; }
+            b.d.tex[0] = m_canvas_tex;
+            b.tamin = 0; b.tamax = 255;
+            b.uv_u = 1.0f / (16.0f * c.w); b.uv_v = 1.0f / (16.0f * c.h);
+            b.st_s = w / c.w; b.st_t = h / c.h;
+            u.tex[0] = -1e6f;
+            return;
+        }
         const Texture* t = texture(tex0, tex1, m_regs.read(GS_REG_MIPTBP1_1 + ctx));
         if (!t) { b.skip = true; return; }
         b.d.tex[0] = t->gpu;
@@ -755,16 +828,29 @@ private:
         const float fix = (float)(alpha >> 32 & 255) / 128.0f;
         if (C == 1) WARN_ONCE("blend by destination alpha (ALPHA %02x)", (unsigned)alpha & 255);
         const float cs = (A == 0) - (float)(B == 0), cd = (A == 1) - (float)(B == 1);
-        if (cs < 0) WARN_ONCE("blend subtracts the source (ALPHA %02x)", (unsigned)alpha & 255);
         float* k = b.d.u.blend;
         k[0] = D == 0; k[2] = D == 1;
         if (C == 0) { k[1] = cs; k[3] = cd; }
         else { k[0] += cs * fix; k[2] += cd * fix; k[1] = k[3] = 0; }
         const bool pabe = m_regs.read(GS_REG_PABE) & 1;
         b.d.u.alpha[3] = pabe ? 1.0f : 0.0f;
-        if (k[3] != 0 || pabe) b.d.blend = Blend::Dual;
+        if (k[1] < 0 || k[0] < 0) {
+            /* Cd - Cs * factor is the one form with a minus the ROP has. */
+            if (k[0] > 0 || k[1] > 0 || k[2] != 1 || k[3] != 0 || pabe) WARN_ONCE("blend subtracts the source (ALPHA %02x)", (unsigned)alpha & 255);
+            k[0] = -k[0]; k[1] = -k[1];
+            b.d.blend = Blend::Sub;
+        } else if (k[3] != 0 || pabe) b.d.blend = Blend::Dual;
         else if (k[2] == 1) b.d.blend = Blend::Add;
-        else { b.d.blend = Blend::Const; b.d.blend_const = std::clamp(k[2], 0.0f, 1.0f); }
+        else if (k[2] < 0 && b.sprite) {
+            b.d.blend = Blend::Off;
+            b.d.shader = Shader::Effect;
+            b.d.tex[2] = b.color->tex;
+            b.single = true;
+        } else {
+            if (k[2] < 0) WARN_ONCE("blend factor past one on triangles, clamped (ALPHA %02x FIX %02x)", (unsigned)alpha & 255, (unsigned)(alpha >> 32 & 255));
+            b.d.blend = Blend::Const;
+            b.d.blend_const = std::clamp(k[2], 0.0f, 1.0f);
+        }
     }
 
     /* Rebuilds the batch from the registers. `rows` is how far down a sprite
@@ -791,7 +877,6 @@ private:
         if (z.psm != GS_PSMZ32) WARN_ONCE("ZBUF psm %02x drawn as 32-bit", z.psm);
         if (p.fge) WARN_ONCE("fog primitive drawn without fog");
         if (p.aa1 && m_prim != 6) WARN_ONCE("AA1 ignored on primitive %u", m_prim);
-        if (m_regs.read(GS_REG_FBA_1 + c) & 1) WARN_ONCE("FBA ignored");
         if (m_regs.read(GS_REG_DTHE) & 1) WARN_ONCE("dithering ignored");
         if (m_regs.read(GS_REG_SCANMSK) & 2) WARN_ONCE("SCANMSK ignored");
 
@@ -819,6 +904,8 @@ private:
         u.blend[0] = 1;
         u.alpha[1] = 255;
         u.fx[3] = 1e9f;
+        u.edge[0] = u.edge[1] = 1e9f;
+        if (m_regs.read(GS_REG_FBA_1 + c) & 1) u.func[3] = 128;
 
         if (p.tme) { bind_source(b, c); if (b.skip) { adopt(b); return; } }
         else u.fx[0] = kFxNone;
@@ -910,21 +997,21 @@ private:
             const bool all = !inv && lo >= d.u.alpha[0] && hi <= d.u.alpha[1];
             const bool none = !inv && (hi < d.u.alpha[0] || lo > d.u.alpha[1]);
             if (b.afail == 2) WARN_ONCE("AFAIL 2 (depth only) drops the failing pixels");
-            if (b.afail == 3) WARN_ONCE("AFAIL 3 (colour without alpha) writes the alpha");
             const bool keeps_colour = b.afail & 1;
             pass = !none;
             fail = !all && keeps_colour;
-            if (keeps_colour && !d.zwrite) { pass = true; fail = false; }
+            if (b.afail == 1 && !d.zwrite) { pass = true; fail = false; }
             else if (!all && !none && d.shader != Shader::Effect) {
                 if (d.shader == Shader::Tex) d.shader = Shader::TexTest;
                 else d.shader = Shader::Effect;
             }
-            if (all || none || (pass && !fail && keeps_colour)) { d.u.alpha[0] = 0; d.u.alpha[1] = 255; d.u.alpha[2] = 0; }
+            if (all || none || (pass && !fail && b.afail == 1)) { d.u.alpha[0] = 0; d.u.alpha[1] = 255; d.u.alpha[2] = 0; }
         }
         if (pass) emit(d, count);
         if (fail) {
             Draw f = d;
             f.zwrite = false;
+            f.alpha_write = b.afail != 3;
             if (pass) f.u.alpha[2] = d.u.alpha[2] > 0 ? 0.0f : 1.0f;
             emit(f, count);
         }
@@ -1066,8 +1153,11 @@ private:
         const Batch& s = m_batch;
         if (s.tme || s.d.blend != Blend::Off || s.atst != 1 || s.d.ztst != 1 || s.single || s.d.shader != Shader::Flat) return false;
         const float w = (float)s.color->w, h = (float)s.color->h;
-        if (s.sc[0] || s.sc[1] || s.sc[2] != (int)w || s.sc[3] != (int)h) return false;
-        if (std::min(x[0], x[1]) > 0 || std::min(y[0], y[1]) > 0 || std::max(x[0], x[1]) < w || std::max(y[0], y[1]) < h) return false;
+        /* At 60 Hz the game draws 448 lines and one blur reads 512. Clearing
+         * the 64 it never shows costs nothing and is still a clear. */
+        const float rows = h == 512 ? 448 : h;
+        if (s.sc[0] || s.sc[1] || s.sc[2] != (int)w || (float)s.sc[3] < rows) return false;
+        if (std::min(x[0], x[1]) > 0 || std::min(y[0], y[1]) > 0 || std::max(x[0], x[1]) < w || std::max(y[0], y[1]) < rows) return false;
         m_batch_first = m_in; /* whatever this batch had drawn is covered */
         Target* c = s.color; Target* z = s.d.zwrite ? s.depth : nullptr;
         m_gpu->clear_color(c->tex, b.rgba);
@@ -1080,14 +1170,18 @@ private:
     /* ---- display --------------------------------------------------------- */
 
     bool scanout(unsigned field) {
-        const ScanoutPlan plan = crtc_plan(m_regs, GSR_RASTER_WINDOW, GSR_DEINTERLACE_BOB, field);
+        const ScanoutPlan plan = crtc_plan(m_regs, GSR_RASTER_CRT, GSR_DEINTERLACE_BOB, field);
         if (!plan.have_picture) return false;
         const ScanoutPush& p = plan.push;
         if (p.c1_enable && p.c2_enable) WARN_ONCE("two display circuits: only the second is shown");
         const uint32_t base = p.c2_enable ? p.c2_base_block : p.c1_base_block, bw = p.c2_enable ? p.c2_fbw : p.c1_fbw;
-        const uint32_t w = p.c2_enable ? p.c2_w : p.c1_w, psm = p.c2_enable ? p.c2_psm : p.c1_psm;
-        uint32_t h = p.c2_enable ? p.c2_h : p.c1_h;
+        const uint32_t w = std::min(p.c2_enable ? p.c2_w : p.c1_w, p.frame_w), psm = p.c2_enable ? p.c2_psm : p.c1_psm;
+        uint32_t h = std::min(p.c2_enable ? p.c2_h : p.c1_h, p.interlaced ? p.frame_h / 2 : p.frame_h);
+        float left = (float)(p.c2_enable ? p.c2_dbx : p.c1_dbx), top = (float)(p.c2_enable ? p.c2_dby : p.c1_dby);
         if (p.interlaced && !p.ffmd) h *= 2;
+        /* The two fields' lines are half a line apart. Which way round is
+         * measured: this one holds still, the other trembles. */
+        else if (p.interlaced) top += field & 1 ? 0.25f : -0.25f;
         if (!w || !h) return false;
 
         Draw d;
@@ -1096,7 +1190,9 @@ private:
         float sw, sh;
         if (o & kTargetBit) {
             const Target& t = m_targets[o & ~kTargetBit];
-            if (t.fbp * 32 != base || t.fbw != bw || t.depth || t.z_source) { WARN_ONCE("display circuit inside another target"); return false; }
+            const uint32_t rows = base / 32 - t.fbp;
+            if (base / 32 < t.fbp || t.fbw != bw || rows % bw || t.depth || t.z_source) { WARN_ONCE("display circuit inside another target"); return false; }
+            top += (float)(rows / bw * 32);
             d.tex[0] = t.tex; sw = (float)t.w; sh = (float)t.h;
         } else {
             uint32_t tw = 6, th = 6;
@@ -1112,7 +1208,7 @@ private:
         d.sampler = sampler_index(true, true, true, GS_FILT_LINEAR);
         float ow = (float)m_cfg.out_w, oh = (float)m_cfg.out_h, x0 = 0, x1 = ow;
         if (!m_cfg.native) {
-            const float shown = std::min(ow, std::round(oh * (float)(m_aspect > 0 ? m_aspect : plan.display_aspect)));
+            const float shown = std::min(ow, std::round(oh * (float)(m_aspect > 0 && !p.interlaced ? m_aspect : plan.display_aspect)));
             x0 = std::floor((ow - shown) / 2); x1 = x0 + shown;
         } else { x1 = (float)w; }
         const float y1 = m_cfg.native ? (float)h : oh;
@@ -1122,9 +1218,10 @@ private:
         d.u.tex[0] = -1e6f; d.u.tex[1] = 255;
         d.u.func[1] = 1; /* decal, opaque */
         d.u.size[0] = ow; d.u.size[1] = oh;
+        d.u.edge[0] = d.u.edge[1] = 1e9f;
         const uint32_t base_v = m_vn, first = m_in;
         for (int k = 0; k < 4; ++k)
-            m_stream.v[m_vn++] = Vertex{k & 1 ? x1 : x0, k >> 1 ? y1 : 0, 0, 0x80808080, k & 1 ? w / sw : 0, k >> 1 ? h / sh : 0, 1};
+            m_stream.v[m_vn++] = Vertex{k & 1 ? x1 : x0, k >> 1 ? y1 : 0, 0, 0x80808080, (left + (k & 1 ? w : 0)) / sw, (top + (k >> 1 ? h : 0)) / sh, 1};
         static const uint8_t kQuad[6] = {0, 1, 2, 2, 1, 3};
         for (uint8_t k : kQuad) m_stream.i[m_in++] = base_v + k;
         m_batch_first = m_in;
@@ -1149,6 +1246,10 @@ private:
     std::deque<Upload> m_uploads; /* 0 unused */
     std::vector<uint16_t> m_free_uploads;
     uint16_t m_receiving = 0;
+    uint16_t m_canvas = 0;
+    uint32_t m_tile_x = 0, m_tile_y = 0, m_tile_bytes = 0;
+    bool m_canvas_dirty = false;
+    uint32_t m_canvas_tex = 0, m_canvas_w = 0;
 
     Target m_targets[kMaxTargets];
     uint32_t m_target_count = 0;
