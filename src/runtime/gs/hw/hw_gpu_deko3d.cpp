@@ -252,10 +252,15 @@ public:
         if (d.blend != Blend::Off) {
             dk::BlendState bs;
             bs.setOps(d.blend == Blend::Sub ? DkBlendOp_RevSub : DkBlendOp_Add, DkBlendOp_Add);
-            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Add || d.blend == Blend::Sub ? DkBlendFactor_One : d.blend == Blend::Const ? DkBlendFactor_ConstColor : DkBlendFactor_Src1Color,
+            /* The library gives the destination alpha the factor of the
+             * destination colour (gpu_3d_state.cpp, dkCmdBufBindBlendStates).
+             * Every factor here is therefore one whose own alpha is 0: the
+             * constant's, or the shader's second output. */
+            bs.setFactors(DkBlendFactor_One, d.blend == Blend::Dual ? DkBlendFactor_Src1Color : DkBlendFactor_ConstColor,
                           DkBlendFactor_One, DkBlendFactor_Zero);
             c.bindBlendStates(0, bs);
-            c.setBlendConst(d.blend_const, d.blend_const, d.blend_const, 1);
+            const float k = d.blend == Blend::Const ? d.blend_const : 1.0f;
+            c.setBlendConst(k, k, k, 0);
         }
         for (uint32_t i = 0; i < 3; ++i)
             if (d.tex[i]) c.bindTextures(DkStage_Fragment, i, dkMakeTextureHandle(d.tex[i], i ? 0 : d.sampler));

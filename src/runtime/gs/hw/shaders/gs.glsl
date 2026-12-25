@@ -111,7 +111,7 @@ void main() {
     // The GS truncates the blended sum and the ROP rounds it: truncating this
     // half keeps the many full-screen passes from brightening the picture.
     o_color = vec4(floor(c.rgb * cs + 0.02), c.a + (c.a < u.func.w ? 128.0 : 0.0)) / 255.0;
-    o_factor = vec4(cd);
+    o_factor = vec4(vec3(cd), 0.0);
 #endif
 }
 #endif
