@@ -1991,3 +1991,78 @@ if(APPLE)
         endif()
     ")
 endif()
+
+# ---- hardware rasteriser GS backend ----------------------------------------
+#
+# gs/hw/ (docs/technical-notes.md). icorecomp-gs-hw is the backend itself, over deko3d
+# when building for the Switch and over headless OpenGL elsewhere; the replay
+# and survey tools only exist with OpenGL.
+option(ICORECOMP_HW_GS "Build the hardware rasteriser GS backend (gs/hw)" OFF)
+if(ICORECOMP_HW_GS)
+    set(_hw ${CMAKE_SOURCE_DIR}/src/runtime/gs/hw)
+    set(_hw_gen ${CMAKE_BINARY_DIR}/hw_shaders)
+    file(MAKE_DIRECTORY ${_hw_gen})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hw}/shaders/gs.glsl)
+    file(READ ${_hw}/shaders/gs.glsl _glsl)
+
+    add_library(icorecomp-gs-hw STATIC
+        ${_hw}/hw_backend.cpp
+        src/runtime/gs/render/gs_clut.cpp
+        src/runtime/gs/render/gs_crtc.cpp
+        src/runtime/gs/render/gs_draw.cpp
+        src/runtime/gs/render/gs_vram.cpp)
+    target_include_directories(icorecomp-gs-hw PUBLIC ${CMAKE_SOURCE_DIR}/src/runtime
+        PRIVATE ${CMAKE_SOURCE_DIR}/include ${_hw_gen})
+    target_compile_options(icorecomp-gs-hw PRIVATE -Wall -Wextra -fno-strict-aliasing)
+
+    if(NINTENDO_SWITCH)
+        find_program(ICORECOMP_UAM uam HINTS $ENV{DEVKITPRO}/tools/bin REQUIRED)
+        set(_dksh "")
+        foreach(_s IN ITEMS "vert:STAGE_VERTEX" "flat:FS_FLAT" "count:FS_COUNT" "tex:FS_TEX" "test:FS_TEX;FS_TEST" "effect:FS_EFFECT")
+            string(REPLACE ":" ";" _parts "${_s}")
+            list(POP_FRONT _parts _name)
+            set(_defs "")
+            foreach(_d IN LISTS _parts)
+                string(APPEND _defs "#define ${_d}\n")
+            endforeach()
+            file(WRITE ${_hw_gen}/${_name}.glsl.tmp "#version 460\n${_defs}${_glsl}")
+            configure_file(${_hw_gen}/${_name}.glsl.tmp ${_hw_gen}/${_name}.glsl COPYONLY)
+            if(_name STREQUAL "vert")
+                set(_stage vert)
+            else()
+                set(_stage frag)
+            endif()
+            add_custom_command(OUTPUT ${_hw_gen}/${_name}.dksh
+                COMMAND ${ICORECOMP_UAM} -s ${_stage} -o ${_hw_gen}/${_name}.dksh ${_hw_gen}/${_name}.glsl
+                DEPENDS ${_hw_gen}/${_name}.glsl VERBATIM)
+            list(APPEND _dksh ${_hw_gen}/${_name}.dksh)
+        endforeach()
+        # .incbin rather than romfs: the backend then owes nothing to the
+        # application's file layout.
+        enable_language(ASM)
+        set(_asm "    .section .rodata\n")
+        foreach(_f IN LISTS _dksh)
+            get_filename_component(_name ${_f} NAME_WE)
+            string(APPEND _asm "    .balign 256\n    .global hw_${_name}_dksh, hw_${_name}_dksh_end\nhw_${_name}_dksh:\n    .incbin \"${_f}\"\nhw_${_name}_dksh_end:\n")
+        endforeach()
+        file(WRITE ${_hw_gen}/shaders.S "${_asm}")
+        set_source_files_properties(${_hw_gen}/shaders.S PROPERTIES OBJECT_DEPENDS "${_dksh}")
+        target_sources(icorecomp-gs-hw PRIVATE ${_hw}/hw_gpu_deko3d.cpp ${_hw_gen}/shaders.S)
+        target_link_libraries(icorecomp-gs-hw PUBLIC deko3d)
+        add_executable(icorecomp-gs-hw-replay ${_hw}/hw_replay.cpp
+            src/runtime/gs/render/gs_dump_parse.cpp src/runtime/gs/render/gs_render_log_stubs.cpp)
+        target_link_libraries(icorecomp-gs-hw-replay PRIVATE icorecomp-gs-hw nx)
+        target_include_directories(icorecomp-gs-hw-replay PRIVATE ${CMAKE_SOURCE_DIR}/include)
+        nx_create_nro(icorecomp-gs-hw-replay)
+    else()
+        file(WRITE ${_hw_gen}/gs.glsl.inc "R\"GLSL(${_glsl})GLSL\"")
+        target_sources(icorecomp-gs-hw PRIVATE ${_hw}/hw_gpu_gl.cpp)
+        target_link_libraries(icorecomp-gs-hw PUBLIC EGL GL)
+        add_executable(icorecomp-gs-hw-replay ${_hw}/hw_replay.cpp
+            src/runtime/gs/render/gs_dump_parse.cpp src/runtime/gs/render/gs_render_log_stubs.cpp)
+        target_link_libraries(icorecomp-gs-hw-replay PRIVATE icorecomp-gs-hw)
+        target_include_directories(icorecomp-gs-hw-replay PRIVATE ${CMAKE_SOURCE_DIR}/include)
+        add_executable(icorecomp-gs-survey ${_hw}/hw_survey.cpp src/runtime/gs/render/gs_dump_parse.cpp)
+        target_include_directories(icorecomp-gs-survey PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
+    endif()
+endif()
