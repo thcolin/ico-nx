@@ -42,8 +42,11 @@ vec4 texture_function(vec4 ct) {
 }
 
 vec4 sample_plain() {
+    vec2 uv = min(v_stq.xy / v_stq.z, u.edge.xy);
+    // The GS places a texel to a sixteenth; twenty blurs in a row show it.
+    if (u.edge.z > 0.0) uv = floor(uv * u.edge.zw + 0.02) / u.edge.zw;
     float lod = u.tex.x - log2(max(abs(v_stq.z), 1e-30));
-    vec4 ct = floor(textureLod(t_source, min(v_stq.xy / v_stq.z, u.edge.xy), lod) * 255.0 + 0.5);
+    vec4 ct = floor(textureLod(t_source, uv, lod) * 255.0 + 0.5);
     if (u.tex.y >= 0.0) ct.a = u.tex.y;
     return ct;
 }

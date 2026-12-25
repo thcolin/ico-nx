@@ -198,10 +198,10 @@ public:
                 m_queued = 0;
                 m_prim = (uint32_t)v & 7;
                 break;
-            case GS_REG_TEX0_1: case GS_REG_TEX0_2: load_clut(v); break;
+            case GS_REG_TEX0_1: case GS_REG_TEX0_2: v = plain_cpsm(v); load_clut(v); break;
             case GS_REG_TEX2_1: case GS_REG_TEX2_2:
                 a -= GS_REG_TEX2_1 - GS_REG_TEX0_1;
-                v = apply_tex2(m_regs.read(a), v);
+                v = plain_cpsm(apply_tex2(m_regs.read(a), v));
                 load_clut(v);
                 break;
             case GS_REG_TRXDIR: m_regs.write(a, v); transfer((uint32_t)v & 3); return;
@@ -230,6 +230,10 @@ public:
     }
 
 private:
+    /* The cliff names a 24-bit palette; the unit reads it as a 32-bit one. */
+    static uint64_t plain_cpsm(uint64_t tex0) {
+        return (tex0 >> 51 & 15) == GS_PSMCT24 ? tex0 & ~(1ull << 51) : tex0;
+    }
     static uint64_t now() {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -718,6 +722,7 @@ private:
             b.st_s = w / real.w; b.st_t = h / real.h;
             u.size[2] = (float)real.w; u.size[3] = (float)real.h;
             /* The texture may be only the top of the target. */
+            if (real.tw == real.w && gs_tex1_mmag(t1)) { u.edge[2] = 16.0f * real.w; u.edge[3] = 16.0f * real.h; }
             if (wms && w < real.w) u.edge[0] = w / real.w - 0.5f / real.tw;
             if (wmt && h < real.h) u.edge[1] = h / real.h - 0.5f / real.th;
             b.tamin = 0; b.tamax = 255;
@@ -924,21 +929,21 @@ private:
             const bool all = !inv && lo >= d.u.alpha[0] && hi <= d.u.alpha[1];
             const bool none = !inv && (hi < d.u.alpha[0] || lo > d.u.alpha[1]);
             if (b.afail == 2) WARN_ONCE("AFAIL 2 (depth only) drops the failing pixels");
-            if (b.afail == 3) WARN_ONCE("AFAIL 3 (colour without alpha) writes the alpha");
             const bool keeps_colour = b.afail & 1;
             pass = !none;
             fail = !all && keeps_colour;
-            if (keeps_colour && !d.zwrite) { pass = true; fail = false; }
+            if (b.afail == 1 && !d.zwrite) { pass = true; fail = false; }
             else if (!all && !none && d.shader != Shader::Effect) {
                 if (d.shader == Shader::Tex) d.shader = Shader::TexTest;
                 else d.shader = Shader::Effect;
             }
-            if (all || none || (pass && !fail && keeps_colour)) { d.u.alpha[0] = 0; d.u.alpha[1] = 255; d.u.alpha[2] = 0; }
+            if (all || none || (pass && !fail && b.afail == 1)) { d.u.alpha[0] = 0; d.u.alpha[1] = 255; d.u.alpha[2] = 0; }
         }
         if (pass) emit(d, count);
         if (fail) {
             Draw f = d;
             f.zwrite = false;
+            f.alpha_write = b.afail != 3;
             if (pass) f.u.alpha[2] = d.u.alpha[2] > 0 ? 0.0f : 1.0f;
             emit(f, count);
         }
@@ -1080,8 +1085,11 @@ private:
         const Batch& s = m_batch;
         if (s.tme || s.d.blend != Blend::Off || s.atst != 1 || s.d.ztst != 1 || s.single || s.d.shader != Shader::Flat) return false;
         const float w = (float)s.color->w, h = (float)s.color->h;
-        if (s.sc[0] || s.sc[1] || s.sc[2] != (int)w || s.sc[3] != (int)h) return false;
-        if (std::min(x[0], x[1]) > 0 || std::min(y[0], y[1]) > 0 || std::max(x[0], x[1]) < w || std::max(y[0], y[1]) < h) return false;
+        /* At 60 Hz the game draws 448 lines and one blur reads 512. Clearing
+         * the 64 it never shows costs nothing and is still a clear. */
+        const float rows = h == 512 ? 448 : h;
+        if (s.sc[0] || s.sc[1] || s.sc[2] != (int)w || (float)s.sc[3] < rows) return false;
+        if (std::min(x[0], x[1]) > 0 || std::min(y[0], y[1]) > 0 || std::max(x[0], x[1]) < w || std::max(y[0], y[1]) < rows) return false;
         m_batch_first = m_in; /* whatever this batch had drawn is covered */
         Target* c = s.color; Target* z = s.d.zwrite ? s.depth : nullptr;
         m_gpu->clear_color(c->tex, b.rgba);

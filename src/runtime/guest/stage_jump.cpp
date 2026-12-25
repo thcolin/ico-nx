@@ -28,7 +28,11 @@ recomp_fn_t g_switch = nullptr;
 
 void switch_stage(R5900Context* ctx) {
     const int asked = ctx->r[4].s32x[0];
-    if (!g_stage || asked != kNewGameStage) { g_switch(ctx); return; }
+    if (!g_stage || asked != kNewGameStage) {
+        rt_log_info("stage", "stage %d requested", asked);
+        g_switch(ctx);
+        return;
+    }
     const uint64_t stage = (uint64_t)g_stage;
     g_stage = 0;
     ctx->r[4].u64x[0] = stage;

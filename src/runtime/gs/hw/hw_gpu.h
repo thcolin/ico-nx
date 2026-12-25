@@ -31,7 +31,8 @@ struct Uniforms {
     float func[4];   /* output alpha = x * Af + y * At + z * At * Af / 128, w = 128 for FBA */
     float fx[4];     /* effect source mode, destination alpha test, depth to index, Z limit */
     float size[4];   /* native target w, h, native source w, h */
-    float edge[4];   /* last coordinate a clamped texture may sample s, t; unused */
+    float edge[4];   /* last coordinate a clamped texture may sample s, t, sixteenths of
+                      * a native texel per unit of s, t, or 0 */
 };
 
 enum class Format : uint8_t { Rgba8, Depth };
@@ -57,8 +58,10 @@ struct Draw {
     int32_t scissor[4] = {};   /* x, y, w, h in target texels */
     Shader shader = Shader::Flat;
     Blend blend = Blend::Off;
+    bool alpha_write = true;
     uint8_t ztst = 1;          /* GS code: 1 always, 2 gequal, 3 greater */
     bool zwrite = false;
+    uint8_t pad[3] = {};       /* draws are compared as bytes */
     float blend_const = 0;
     Uniforms u{};
 };

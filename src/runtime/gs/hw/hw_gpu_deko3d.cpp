@@ -205,6 +205,7 @@ public:
     void clear_color(uint32_t id, uint32_t rgba) override {
         bind_targets(id, 0);
         full_scissor(id);
+        cmd().bindColorWriteState(dk::ColorWriteState{});
         cmd().clearColor(0, DkColorMask_RGBA, (rgba & 255) / 255.0f, (rgba >> 8 & 255) / 255.0f, (rgba >> 16 & 255) / 255.0f, (rgba >> 24) / 255.0f);
         m_images[id]->written = true;
     }
@@ -228,6 +229,8 @@ public:
         static const DkCompareOp kFunc[4] = {DkCompareOp_Never, DkCompareOp_Always, DkCompareOp_Gequal, DkCompareOp_Greater};
         ds.setDepthTestEnable(d.depth != 0).setDepthWriteEnable(d.depth && d.zwrite).setDepthCompareOp(kFunc[d.ztst]);
         c.bindDepthStencilState(ds);
+        dk::ColorWriteState cw;
+        c.bindColorWriteState(cw.setMask(0, d.alpha_write ? DkColorMask_RGBA : DkColorMask_RGB));
         dk::ColorState cs;
         c.bindColorState(cs.setBlendEnable(0, d.blend != Blend::Off));
         if (d.blend != Blend::Off) {

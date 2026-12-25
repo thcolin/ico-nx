@@ -113,6 +113,7 @@ public:
     Stream next_stream() override { return {m_v.data(), m_i.data(), kVertices, kIndices}; }
 
     void clear_color(uint32_t id, uint32_t rgba) override {
+        glColorMask(1, 1, 1, 1);
         const float c[4] = {(rgba & 255) / 255.0f, (rgba >> 8 & 255) / 255.0f, (rgba >> 16 & 255) / 255.0f, (rgba >> 24) / 255.0f};
         glDisable(GL_SCISSOR_TEST);
         glClearNamedFramebufferfv(m_tex[id].fbo, GL_COLOR, 0, c);
@@ -144,6 +145,7 @@ public:
             glBlendEquationSeparate(d.blend == Blend::Sub ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
             glBlendFuncSeparate(GL_ONE, d.blend == Blend::Add || d.blend == Blend::Sub ? GL_ONE : d.blend == Blend::Const ? GL_CONSTANT_COLOR : GL_SRC1_COLOR, GL_ONE, GL_ZERO);
         }
+        glColorMask(1, 1, 1, d.alpha_write);
         glUseProgram(m_prog[(int)d.shader]);
         for (GLuint i = 0; i < 3; ++i) glBindTextureUnit(i, d.tex[i] ? m_tex[d.tex[i]].id : 0);
         glBindSampler(0, m_samplers[d.sampler]);
