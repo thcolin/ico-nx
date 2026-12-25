@@ -176,7 +176,9 @@ public:
             evict();
         }
         m_dirty = true;
-        m_stats.cpu_ns += now() - t0;
+        const uint64_t t1 = now();
+        m_stats.cpu_ns += t1 - t0;
+        report(shown, t1);
         return shown;
     }
 
@@ -232,6 +234,27 @@ public:
     }
 
 private:
+    /* One line every 180 fields: what a console run is judged by. */
+    void report(bool shown, uint64_t t) {
+        if (shown) {
+            const uint64_t g = m_gpu->gpu_ns();
+            ++m_rep.pictures;
+            m_rep.gpu += g;
+            m_rep.gpu_worst = std::max(m_rep.gpu_worst, g);
+        }
+        if (++m_rep.fields < 180) return;
+        const double n = m_rep.pictures ? m_rep.pictures : 1, s = (t - m_rep.since) / 1e9;
+        if (m_rep.since) {
+            rt_log_info("gshw", "%.1f fields/s, %.1f pictures/s; GPU %.2f ms a picture, worst %.2f; CPU %.2f ms a field",
+                m_rep.fields / s, m_rep.pictures / s, m_rep.gpu / 1e6 / n, m_rep.gpu_worst / 1e6,
+                (m_stats.cpu_ns - m_rep.cpu) / 1e6 / m_rep.fields);
+        }
+        m_rep = {};
+        m_rep.since = t;
+        m_rep.cpu = m_stats.cpu_ns;
+    }
+    struct Report { uint32_t fields = 0, pictures = 0; uint64_t gpu = 0, gpu_worst = 0, since = 0, cpu = 0; } m_rep;
+
     /* The cliff names a 24-bit palette; the unit reads it as a 32-bit one. */
     static uint64_t plain_cpsm(uint64_t tex0) {
         return (tex0 >> 51 & 15) == GS_PSMCT24 ? tex0 & ~(1ull << 51) : tex0;

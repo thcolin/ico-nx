@@ -62,6 +62,7 @@ public:
         }
         rt_fatal("gshw", nullptr, "out of image memory (%u bytes wanted, %zu blocks held)", size, m_blocks.size());
     }
+    void destroy() { for (Block& b : m_blocks) b.mem.destroy(); }
     void release(const Slice& s) {
         auto& h = m_blocks[s.block].holes;
         auto it = h.emplace(s.offset, s.size).first;
@@ -148,9 +149,20 @@ public:
     }
 
     ~DekoGpu() override {
-        /* The rest dies with the process; the window must not. */
+        /* hbloader outlives the NRO and reuses its heap for the next one, so
+         * no page may stay mapped by the GPU. */
         m_queue.waitIdle();
         m_swapchain.destroy();
+        for (Slot& s : m_slots) {
+            s.cmd.destroy();
+            for (dk::MemBlock m : s.data.chunks) m.destroy();
+            for (dk::MemBlock m : s.commands.chunks) m.destroy();
+        }
+        m_queue.destroy();
+        m_pool.destroy();
+        m_code.destroy();
+        m_static.destroy();
+        m_dev.destroy();
     }
 
     uint32_t create(uint32_t w, uint32_t h, uint32_t levels, Format f, bool target) override {

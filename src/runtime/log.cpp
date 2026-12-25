@@ -722,7 +722,7 @@ void rt_log_init(const char* dir, bool file_allowed, bool console_wanted) {
             }
             return;
         }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
         candidates.push_back(base + "/icorecomp.log");
 #else
         /* POSIX runs are launched from a shell that keeps the output, so

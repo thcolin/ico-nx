@@ -557,7 +557,9 @@ GsBackend* make_backend(const char* mode, const char* dump_path) {
 #if defined(__SWITCH__) && defined(ICORECOMP_HW_GS)
     if (!mode || std::strcmp(mode, "dump") != 0) {
         rt_log_info("gs", "GS backend: gs/hw on deko3d, 1280x720");
-        return gshw::make_backend(gshw::make_deko3d_gpu(nwindowGetDefault(), 1280, 720), {}).release();
+        GsBackend* live = gshw::make_backend(gshw::make_deko3d_gpu(nwindowGetDefault(), 1280, 720), {}).release();
+        if (mode && std::strcmp(mode, "both") == 0) return new TeeBackend(live, rt_gs_make_dump_backend(dump_path));
+        return live;
     }
 #endif
     if (!mode || !*mode) {

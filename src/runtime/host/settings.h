@@ -299,10 +299,14 @@ struct RtSettings {
     } achievements;
     struct {
         bool log_file = true;
+#ifdef __SWITCH__
+        int profile_fields = 0;
+#else
         int profile_fields = 180;       /* 0 disables; 180 is the pre-settings
                                          * ICORECOMP_PROFILE-unset default (prof.h
                                          * g_every), kept so an env-less run still
                                          * produces a diagnosable log */
+#endif
         /* The guest field pacer's cap, in fields per second.
          *
          *   RT_FPS_LIMIT_MODE_RATE (-1, the default)
