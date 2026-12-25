@@ -188,6 +188,9 @@ int rt_pgs_replay(const char* dump_path, const char* screenshot_path, int verbos
                          res.mode_width, res.mode_height);
         }
         if (res.image) last = res;
+        /* Without this nothing the device deferred is ever freed, and a software
+         * driver runs out of memory within a few dozen fields. */
+        device.next_frame_context();
     }
 
     iface.flush();
