@@ -1,0 +1,32 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Ico",
+  "wikidata": "Q1324448",
+  "system": "PS2",
+  "type": "recomp",
+  "project": "ico-nx",
+  "status": "playable",
+  "targets": [
+    "Switch"
+  ],
+  "original": {
+    "region": "Europe",
+    "serial": "SCES-50760",
+    "sha1": "da3644c54c26fe760f3b6a591a5fc2eab396ed2b"
+  },
+  "toolchain": "ico-recomp",
+  "approach": "The game's MIPS code translated to C++ ahead of time and compiled for the Switch, with the PS2's system, sound and graphics rebuilt around it",
+  "maintainers": [
+    {
+      "name": "thcolin",
+      "link": "https://github.com/thcolin"
+    }
+  ],
+  "links": [
+    {
+      "label": "ico-recomp, the translator and PS2 runtime this port starts from",
+      "url": "https://github.com/nathanialf/ico-recomp"
+    }
+  ],
+  "notes": "The SHA-1 is that of SCES_507.60, the program the translator checks; the American and Japanese discs are refused. Title, menus and the first steps in the castle played on the console, in French; 58 stages opened and run on the console without a crash. Nobody has played the whole game through yet. Saves, sound, 16:9 and 60 Hz work."
+}
